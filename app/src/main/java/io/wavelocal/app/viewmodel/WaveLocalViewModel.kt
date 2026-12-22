@@ -1,0 +1,567 @@
+package io.wavelocal.app.viewmodel
+
+import android.content.Context
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import io.wavelocal.app.data.WaveLocalCatalog
+import io.wavelocal.app.player.PlayerBridge
+import io.wavelocal.app.player.PlayerPlaybackState
+import io.wavelocal.app.player.WavePlayerController
+import io.wavelocal.core.Album
+import io.wavelocal.core.Artist
+import io.wavelocal.core.EqualizerEngine
+import io.wavelocal.core.EqualizerState
+import io.wavelocal.core.M3u8Codec
+import io.wavelocal.core.PlaybackQueue
+import io.wavelocal.core.Playlist
+import io.wavelocal.core.QueueState
+import io.wavelocal.core.ReplayGainCalculator
+import io.wavelocal.core.ReplayGainMode
+import io.wavelocal.core.ReplayGainResult
+import io.wavelocal.core.ReplayGainSettings
+import io.wavelocal.core.ReplayGainTags
+import io.wavelocal.core.RepeatMode
+import io.wavelocal.core.ServerConfig
+import io.wavelocal.core.ServerType
+import io.wavelocal.core.SubsonicClient
+import io.wavelocal.core.SubsonicCredentials
+import io.wavelocal.core.Track
+import io.wavelocal.core.WebDavClient
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+enum class LibraryTab(val label: String) {
+    ALBUMS("Albums"),
+    ARTISTS("Artists"),
+    TRACKS("Tracks")
+}
+
+data class WaveLocalUiState(
+    val tracks: List<Track> = emptyList(),
+    val playlists: List<Playlist> = emptyList(),
+    val servers: List<ServerConfig> = emptyList(),
+    val serverStatuses: Map<String, String> = emptyMap(),
+    val libraryTab: LibraryTab = LibraryTab.ALBUMS,
+    val searchQuery: String = "",
+    val losslessOnly: Boolean = false,
+    val queueState: QueueState = QueueState(),
+    val playbackState: PlayerPlaybackState = PlayerPlaybackState(),
+    val equalizerState: EqualizerState = EqualizerState(),
+    val replayGainSettings: ReplayGainSettings = ReplayGainSettings(),
+    val replayGainResult: ReplayGainResult = ReplayGainCalculator.calculate(ReplayGainTags(), ReplayGainSettings()),
+    val lastExportedM3u8: String = "",
+    val bannerMessage: String? = null
+) {
+    val filteredTracks: List<Track>
+        get() = tracks.filter { track ->
+            val matchesLossless = !losslessOnly || track.isLossless
+            val q = searchQuery.trim()
+            val matchesQuery = q.isEmpty() ||
+                track.title.contains(q, ignoreCase = true) ||
+                track.artist.contains(q, ignoreCase = true) ||
+                track.album.contains(q, ignoreCase = true) ||
+                track.format.displayName.contains(q, ignoreCase = true)
+            matchesLossless && matchesQuery
+        }
+
+    val albums: List<Album>
+        get() = filteredTracks
+            .groupBy { it.albumId.ifBlank { "${it.album}-${it.albumArtist}" } }
+            .map { (id, albumTracks) ->
+                val first = albumTracks.first()
+                Album(
+                    id = id,
+                    title = first.album,
+                    artist = first.albumArtist,
+                    year = first.year,
+                    genre = first.genre,
+                    trackCount = albumTracks.size,
+                    durationMs = albumTracks.sumOf { it.durationMs },
+                    coverArtId = first.coverArtId,
+                    isLossless = albumTracks.any { it.isLossless },
+                    source = first.source,
+                    serverId = first.serverId
+                )
+            }
+            .sortedBy { it.title }
+
+    val artists: List<Artist>
+        get() = filteredTracks
+            .groupBy { it.artist }
+            .map { (name, artistTracks) ->
+                Artist(
+                    id = "art-${name.lowercase().hashCode()}",
+                    name = name,
+                    albumCount = artistTracks.map { it.album }.distinct().size,
+                    trackCount = artistTracks.size,
+                    source = artistTracks.first().source
+                )
+            }
+            .sortedBy { it.name }
+}
+
+class WaveLocalViewModel(
+    private val playerBridge: PlayerBridge,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    initialTracks: List<Track> = WaveLocalCatalog.starterTracks()
+) : ViewModel() {
+
+    private val queue = PlaybackQueue()
+    private val equalizer = EqualizerEngine()
+
+    private val _uiState = MutableStateFlow(
+        WaveLocalUiState(
+            tracks = initialTracks,
+            playlists = WaveLocalCatalog.starterPlaylists(initialTracks),
+            servers = WaveLocalCatalog.starterServers(),
+            equalizerState = equalizer.state
+        )
+    )
+    val uiState: StateFlow<WaveLocalUiState> = _uiState.asStateFlow()
+
+    init {
+        if (initialTracks.isNotEmpty()) {
+            queue.setQueue(initialTracks, startIndex = 0)
+            val first = queue.state.currentTrack
+            _uiState.update { it.copy(queueState = queue.state) }
+            if (first != null) {
+                recomputeAndApplyDsp(first)
+                playerBridge.loadAndPlay(first, autoPlay = false)
+            }
+        }
+
+        viewModelScope.launch {
+            playerBridge.playbackState.collect { playback ->
+                _uiState.update { it.copy(playbackState = playback) }
+            }
+        }
+    }
+
+    // --- Library & Scanning ---
+
+    fun setLibraryTab(tab: LibraryTab) {
+        _uiState.update { it.copy(libraryTab = tab) }
+    }
+
+    fun setSearchQuery(query: String) {
+        _uiState.update { it.copy(searchQuery = query) }
+    }
+
+    fun setLosslessOnly(enabled: Boolean) {
+        _uiState.update { it.copy(losslessOnly = enabled) }
+    }
+
+    fun clearBanner() {
+        _uiState.update { it.copy(bannerMessage = null) }
+    }
+
+    fun scanLocalDeviceLibrary(context: Context) {
+        viewModelScope.launch {
+            val scanned = withContext(ioDispatcher) {
+                WaveLocalCatalog.scanDeviceMediaStore(context)
+            }
+            if (scanned.isEmpty()) {
+                _uiState.update {
+                    it.copy(bannerMessage = "No local audio files found in MediaStore; keeping starter lossless catalog.")
+                }
+            } else {
+                _uiState.update { state ->
+                    val merged = (scanned + state.tracks).distinctBy { it.uri }
+                    state.copy(
+                        tracks = merged,
+                        bannerMessage = "Scanned ${scanned.size} local audio tracks via AudioTagParser."
+                    )
+                }
+            }
+        }
+    }
+
+    // --- Queue & Transport ---
+
+    fun playTracks(tracks: List<Track>, startIndex: Int = 0) {
+        if (tracks.isEmpty()) return
+        val qState = queue.setQueue(tracks, startIndex = startIndex)
+        val active = qState.currentTrack ?: return
+        _uiState.update { it.copy(queueState = qState) }
+        recomputeAndApplyDsp(active)
+        playerBridge.loadAndPlay(active, autoPlay = true)
+    }
+
+    fun playAlbum(album: Album) {
+        val albumTracks = _uiState.value.tracks
+            .filter { it.album == album.title && it.albumArtist == album.artist }
+            .sortedWith(compareBy<Track> { it.discNumber }.thenBy { it.trackNumber })
+        playTracks(albumTracks, startIndex = 0)
+    }
+
+    fun playArtist(artist: Artist) {
+        val artistTracks = _uiState.value.tracks.filter { it.artist == artist.name }
+        playTracks(artistTracks, startIndex = 0)
+    }
+
+    fun enqueueNext(track: Track) {
+        val qState = queue.enqueueNext(track)
+        _uiState.update {
+            it.copy(
+                queueState = qState,
+                bannerMessage = "Queued \"${track.title}\" next"
+            )
+        }
+    }
+
+    fun togglePlayPause() {
+        val playback = _uiState.value.playbackState
+        if (playback.activeTrack == null) {
+            val current = queue.state.currentTrack ?: _uiState.value.tracks.firstOrNull() ?: return
+            recomputeAndApplyDsp(current)
+            playerBridge.loadAndPlay(current, autoPlay = true)
+            return
+        }
+        if (playback.isPlaying) {
+            playerBridge.pause()
+        } else {
+            playerBridge.play()
+        }
+    }
+
+    fun seekTo(positionMs: Long) {
+        playerBridge.seekTo(positionMs)
+    }
+
+    fun nextTrack(userInitiated: Boolean = true) {
+        val next = queue.next(userInitiated = userInitiated)
+        _uiState.update { it.copy(queueState = queue.state) }
+        if (next != null) {
+            recomputeAndApplyDsp(next)
+            playerBridge.loadAndPlay(next, autoPlay = true)
+        } else {
+            playerBridge.pause()
+        }
+    }
+
+    fun previousTrack() {
+        val posMs = _uiState.value.playbackState.positionMs
+        val prev = queue.previous(currentPositionMs = posMs)
+        _uiState.update { it.copy(queueState = queue.state) }
+        if (posMs > 3_000L) {
+            playerBridge.seekTo(0L)
+        } else if (prev != null) {
+            recomputeAndApplyDsp(prev)
+            playerBridge.loadAndPlay(prev, autoPlay = true)
+        }
+    }
+
+    fun jumpToQueueIndex(orderIndex: Int) {
+        val target = queue.jumpTo(orderIndex) ?: return
+        _uiState.update { it.copy(queueState = queue.state) }
+        recomputeAndApplyDsp(target)
+        playerBridge.loadAndPlay(target, autoPlay = true)
+    }
+
+    fun removeFromQueue(orderIndex: Int) {
+        val beforeId = queue.state.currentTrack?.id
+        val updated = queue.removeAt(orderIndex)
+        _uiState.update { it.copy(queueState = updated) }
+        val after = updated.currentTrack
+        if (after != null && after.id != beforeId) {
+            recomputeAndApplyDsp(after)
+            playerBridge.loadAndPlay(after, autoPlay = _uiState.value.playbackState.isPlaying)
+        } else if (after == null) {
+            playerBridge.pause()
+        }
+    }
+
+    fun moveQueueItem(fromIndex: Int, toIndex: Int) {
+        val updated = queue.move(fromIndex, toIndex)
+        _uiState.update { it.copy(queueState = updated) }
+    }
+
+    fun toggleShuffle(seed: Long = PlaybackQueue.DEFAULT_SHUFFLE_SEED) {
+        val nextEnabled = !queue.state.isShuffled
+        val updated = queue.setShuffle(nextEnabled, seed = seed)
+        _uiState.update { it.copy(queueState = updated) }
+        updated.currentTrack?.let { recomputeAndApplyDsp(it) }
+    }
+
+    fun cycleRepeatMode() {
+        val updated = queue.cycleRepeatMode()
+        _uiState.update { it.copy(queueState = updated) }
+    }
+
+    fun setSleepTimerMinutes(minutes: Int) {
+        val updated = if (minutes <= 0) queue.cancelSleepTimer() else queue.setSleepTimerMinutes(minutes)
+        _uiState.update { it.copy(queueState = updated) }
+    }
+
+    fun setSleepAtEndOfTrack() {
+        val updated = queue.setSleepAtEndOfTrack()
+        _uiState.update { it.copy(queueState = updated) }
+    }
+
+    // --- 10-Band EQ & ReplayGain ---
+
+    fun setEqualizerEnabled(enabled: Boolean) {
+        val eqState = equalizer.setEnabled(enabled)
+        _uiState.update { it.copy(equalizerState = eqState) }
+        applyDspNow()
+    }
+
+    fun setAutoPreampHeadroom(enabled: Boolean) {
+        val eqState = equalizer.setAutoPreampHeadroom(enabled)
+        _uiState.update { it.copy(equalizerState = eqState) }
+        applyDspNow()
+    }
+
+    fun setEqPreampDb(gainDb: Float) {
+        val eqState = equalizer.setPreampDb(gainDb)
+        _uiState.update { it.copy(equalizerState = eqState) }
+        applyDspNow()
+    }
+
+    fun setEqBandGain(bandIndex: Int, gainDb: Float) {
+        val eqState = equalizer.setBandGain(bandIndex, gainDb)
+        _uiState.update { it.copy(equalizerState = eqState) }
+        applyDspNow()
+    }
+
+    fun applyEqPreset(presetId: String) {
+        val eqState = equalizer.applyPreset(presetId)
+        _uiState.update { it.copy(equalizerState = eqState) }
+        applyDspNow()
+    }
+
+    fun saveCustomEqPreset(name: String) {
+        equalizer.saveCustomPreset(name)
+        _uiState.update {
+            it.copy(
+                equalizerState = equalizer.state,
+                bannerMessage = "Saved custom EQ preset \"$name\""
+            )
+        }
+    }
+
+    fun deleteCustomEqPreset(presetId: String) {
+        val eqState = equalizer.deleteCustomPreset(presetId)
+        _uiState.update { it.copy(equalizerState = eqState) }
+    }
+
+    fun setReplayGainMode(mode: ReplayGainMode) {
+        _uiState.update {
+            it.copy(replayGainSettings = it.replayGainSettings.copy(mode = mode))
+        }
+        applyDspNow()
+    }
+
+    fun setReplayGainPreventClipping(prevent: Boolean) {
+        _uiState.update {
+            it.copy(replayGainSettings = it.replayGainSettings.copy(preventClipping = prevent))
+        }
+        applyDspNow()
+    }
+
+    fun setReplayGainPreampDb(preampDb: Float) {
+        _uiState.update {
+            it.copy(replayGainSettings = it.replayGainSettings.copy(preampWithRgDb = preampDb.coerceIn(-12f, 12f)))
+        }
+        applyDspNow()
+    }
+
+    private fun applyDspNow() {
+        val track = queue.state.currentTrack
+        recomputeAndApplyDsp(track)
+    }
+
+    private fun recomputeAndApplyDsp(track: Track?) {
+        playerBridge.applyEqualizer(equalizer)
+        val rgResult = ReplayGainCalculator.calculate(
+            tags = track?.replayGain ?: ReplayGainTags(),
+            settings = _uiState.value.replayGainSettings,
+            isShuffled = queue.state.isShuffled,
+            additionalHeadroomDb = equalizer.state.effectivePreampDb
+        )
+        playerBridge.applyReplayGain(rgResult)
+        _uiState.update { it.copy(replayGainResult = rgResult) }
+    }
+
+    // --- Playlists & M3U8 ---
+
+    fun exportPlaylistToM3u8(playlist: Playlist): String {
+        val text = M3u8Codec.export(playlist.name, playlist.tracks)
+        _uiState.update { it.copy(lastExportedM3u8 = text) }
+        return text
+    }
+
+    fun exportCurrentQueueToM3u8(name: String = "Active Queue"): String {
+        val text = M3u8Codec.export(name, queue.state.orderedTracks)
+        _uiState.update { it.copy(lastExportedM3u8 = text) }
+        return text
+    }
+
+    fun importM3u8Playlist(rawContent: String, fallbackName: String = "Imported M3U8"): Playlist? {
+        val parsed = M3u8Codec.parse(rawContent, fallbackName = fallbackName)
+        if (parsed.entries.isEmpty()) {
+            _uiState.update { it.copy(bannerMessage = "No valid track entries found in M3U8 content.") }
+            return null
+        }
+        val knownByUri = _uiState.value.tracks.associateBy { it.uri }
+        val resolvedTracks = M3u8Codec.toTracks(parsed).map { imported ->
+            knownByUri[imported.uri] ?: imported
+        }
+        val playlist = Playlist(
+            id = "pl-m3u8-${System.currentTimeMillis()}",
+            name = parsed.name,
+            tracks = resolvedTracks
+        )
+        _uiState.update {
+            it.copy(
+                playlists = it.playlists + playlist,
+                bannerMessage = "Imported playlist \"${playlist.name}\" (${playlist.tracks.size} tracks)"
+            )
+        }
+        return playlist
+    }
+
+    fun createPlaylistFromQueue(name: String) {
+        val tracks = queue.state.orderedTracks
+        if (tracks.isEmpty()) return
+        val cleanName = name.trim().ifEmpty { "Queue Mix ${_uiState.value.playlists.size + 1}" }
+        val playlist = Playlist(
+            id = "pl-${System.currentTimeMillis()}",
+            name = cleanName,
+            tracks = tracks
+        )
+        _uiState.update {
+            it.copy(
+                playlists = it.playlists + playlist,
+                bannerMessage = "Saved playlist \"$cleanName\""
+            )
+        }
+    }
+
+    // --- Navidrome / OpenSubsonic & WebDAV Servers ---
+
+    fun saveServer(config: ServerConfig) {
+        _uiState.update { state ->
+            val updated = state.servers.filterNot { it.id == config.id } + config
+            state.copy(
+                servers = updated,
+                bannerMessage = "Saved ${config.type.label} server \"${config.name}\""
+            )
+        }
+    }
+
+    fun deleteServer(serverId: String) {
+        _uiState.update { state ->
+            state.copy(
+                servers = state.servers.filterNot { it.id == serverId },
+                serverStatuses = state.serverStatuses - serverId
+            )
+        }
+    }
+
+    fun testServerConnection(config: ServerConfig) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(serverStatuses = it.serverStatuses + (config.id to "Testing connection..."))
+            }
+            val status = withContext(ioDispatcher) {
+                runCatching {
+                    when (config.type) {
+                        ServerType.NAVIDROME_SUBSONIC -> {
+                            val client = SubsonicClient(
+                                SubsonicCredentials(
+                                    baseUrl = config.baseUrl,
+                                    username = config.username,
+                                    password = config.password,
+                                    serverId = config.id
+                                )
+                            )
+                            val ping = client.ping()
+                            val kind = ping.type ?: "Subsonic"
+                            "Connected ($kind ${ping.serverVersion})"
+                        }
+                        ServerType.WEBDAV -> {
+                            val ok = WebDavClient.testConnection(config)
+                            if (ok) "Connected (WebDAV ready)" else "WebDAV returned non-2xx status"
+                        }
+                    }
+                }.getOrElse { err ->
+                    "Connection failed: ${err.message ?: err.javaClass.simpleName}"
+                }
+            }
+            _uiState.update {
+                it.copy(serverStatuses = it.serverStatuses + (config.id to status))
+            }
+        }
+    }
+
+    fun syncSubsonicServer(config: ServerConfig) {
+        if (config.type != ServerType.NAVIDROME_SUBSONIC) {
+            testServerConnection(config)
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(serverStatuses = it.serverStatuses + (config.id to "Syncing albums..."))
+            }
+            val result = withContext(ioDispatcher) {
+                runCatching {
+                    val client = SubsonicClient(
+                        SubsonicCredentials(
+                            baseUrl = config.baseUrl,
+                            username = config.username,
+                            password = config.password,
+                            serverId = config.id
+                        )
+                    )
+                    val albums = client.getAlbumList2(type = "newest", size = 20)
+                    val fetchedTracks = albums.flatMap { alb ->
+                        runCatching { client.getAlbum(alb.id).tracks }.getOrDefault(emptyList())
+                    }
+                    fetchedTracks
+                }
+            }
+            result.onSuccess { remoteTracks ->
+                _uiState.update { state ->
+                    val merged = (state.tracks + remoteTracks).distinctBy { it.id }
+                    state.copy(
+                        tracks = merged,
+                        serverStatuses = state.serverStatuses + (config.id to "Synced ${remoteTracks.size} tracks"),
+                        bannerMessage = "Synced ${remoteTracks.size} tracks from ${config.name}"
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { state ->
+                    state.copy(
+                        serverStatuses = state.serverStatuses + (config.id to "Sync failed: ${err.message ?: "error"}")
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        playerBridge.release()
+    }
+
+    class Factory(private val appContext: Context) : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T {
+            lateinit var vm: WaveLocalViewModel
+            val controller = WavePlayerController(
+                context = appContext.applicationContext,
+                onTrackCompleted = { vm.nextTrack(userInitiated = false) }
+            )
+            vm = WaveLocalViewModel(playerBridge = controller)
+            return vm as T
+        }
+    }
+}
