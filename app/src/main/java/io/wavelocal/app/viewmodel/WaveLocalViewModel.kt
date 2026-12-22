@@ -30,10 +30,13 @@ import io.wavelocal.core.Track
 import io.wavelocal.core.WebDavClient
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -115,6 +118,7 @@ class WaveLocalViewModel(
 
     private val queue = PlaybackQueue()
     private val equalizer = EqualizerEngine()
+    private var sleepTimerJob: Job? = null
 
     private val _uiState = MutableStateFlow(
         WaveLocalUiState(
@@ -156,6 +160,10 @@ class WaveLocalViewModel(
 
     fun setLosslessOnly(enabled: Boolean) {
         _uiState.update { it.copy(losslessOnly = enabled) }
+    }
+
+    fun postBanner(message: String) {
+        _uiState.update { it.copy(bannerMessage = message) }
     }
 
     fun clearBanner() {
@@ -296,13 +304,64 @@ class WaveLocalViewModel(
     }
 
     fun setSleepTimerMinutes(minutes: Int) {
-        val updated = if (minutes <= 0) queue.cancelSleepTimer() else queue.setSleepTimerMinutes(minutes)
-        _uiState.update { it.copy(queueState = updated) }
+        sleepTimerJob?.cancel()
+        sleepTimerJob = null
+        val updated = if (minutes <= 0) {
+            queue.cancelSleepTimer()
+        } else {
+            queue.setSleepTimerMinutes(minutes)
+        }
+        _uiState.update {
+            it.copy(
+                queueState = updated,
+                bannerMessage = if (minutes > 0) "Sleep timer set for $minutes min" else "Sleep timer cancelled"
+            )
+        }
+        if (minutes > 0) {
+            startSleepTimerLoop()
+        }
     }
 
     fun setSleepAtEndOfTrack() {
+        sleepTimerJob?.cancel()
+        sleepTimerJob = null
         val updated = queue.setSleepAtEndOfTrack()
-        _uiState.update { it.copy(queueState = updated) }
+        _uiState.update {
+            it.copy(
+                queueState = updated,
+                bannerMessage = "Playback will pause at end of current track"
+            )
+        }
+    }
+
+    /** Advances countdown sleep timer deterministically (also used by unit tests). */
+    fun stepSleepTimerMs(elapsedMs: Long): Boolean {
+        val expired = queue.tickSleepTimer(elapsedMs)
+        _uiState.update { it.copy(queueState = queue.state) }
+        if (expired) {
+            sleepTimerJob?.cancel()
+            sleepTimerJob = null
+            playerBridge.pause()
+            _uiState.update {
+                it.copy(
+                    queueState = queue.state,
+                    bannerMessage = "Sleep timer expired — playback paused"
+                )
+            }
+        }
+        return expired
+    }
+
+    private fun startSleepTimerLoop() {
+        sleepTimerJob?.cancel()
+        sleepTimerJob = viewModelScope.launch {
+            while (isActive && queue.state.sleepTimer.remainingMs > 0L) {
+                delay(1_000L)
+                if (stepSleepTimerMs(1_000L)) {
+                    break
+                }
+            }
+        }
     }
 
     // --- 10-Band EQ & ReplayGain ---
@@ -447,14 +506,29 @@ class WaveLocalViewModel(
 
     // --- Navidrome / OpenSubsonic & WebDAV Servers ---
 
-    fun saveServer(config: ServerConfig) {
+    fun saveServer(config: ServerConfig): Boolean {
+        val url = config.baseUrl.trim()
+        val hasValidScheme = url.startsWith("https://", ignoreCase = true) ||
+            url.startsWith("http://", ignoreCase = true)
+        val hostPart = url.substringAfter("://", "").substringBefore('/').trim()
+        if (!hasValidScheme || hostPart.isEmpty()) {
+            _uiState.update { it.copy(bannerMessage = "Enter a valid http:// or https:// server URL") }
+            return false
+        }
+        val cleanConfig = config.copy(
+            name = config.name.trim().ifEmpty { hostPart },
+            baseUrl = url,
+            username = config.username.trim(),
+            rootPath = config.rootPath.trim().ifEmpty { "/" }
+        )
         _uiState.update { state ->
-            val updated = state.servers.filterNot { it.id == config.id } + config
+            val updated = state.servers.filterNot { it.id == cleanConfig.id } + cleanConfig
             state.copy(
                 servers = updated,
-                bannerMessage = "Saved ${config.type.label} server \"${config.name}\""
+                bannerMessage = "Saved ${cleanConfig.type.label} server \"${cleanConfig.name}\""
             )
         }
+        return true
     }
 
     fun deleteServer(serverId: String) {
@@ -493,7 +567,7 @@ class WaveLocalViewModel(
                         }
                     }
                 }.getOrElse { err ->
-                    "Connection failed: ${err.message ?: err.javaClass.simpleName}"
+                    "Connection failed: ${sanitizeErrorMessage(err.message ?: err.javaClass.simpleName)}"
                 }
             }
             _uiState.update {
@@ -540,15 +614,21 @@ class WaveLocalViewModel(
             }.onFailure { err ->
                 _uiState.update { state ->
                     state.copy(
-                        serverStatuses = state.serverStatuses + (config.id to "Sync failed: ${err.message ?: "error"}")
+                        serverStatuses = state.serverStatuses + (config.id to "Sync failed: ${sanitizeErrorMessage(err.message ?: "error")}")
                     )
                 }
             }
         }
     }
 
+    private fun sanitizeErrorMessage(raw: String): String =
+        raw.replace(Regex("""([?&](?:p|t|s|password|token)=)[^&\s]+""", RegexOption.IGNORE_CASE), "$1***")
+            .replace(Regex("""(https?://[^:\s/]+:)[^@\s/]+@""", RegexOption.IGNORE_CASE), "$1***@")
+
     override fun onCleared() {
         super.onCleared()
+        sleepTimerJob?.cancel()
+        sleepTimerJob = null
         playerBridge.release()
     }
 

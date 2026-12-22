@@ -1,9 +1,15 @@
 package io.wavelocal.app
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -95,6 +101,31 @@ fun WaveLocalRoot(viewModel: WaveLocalViewModel) {
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
 
+    val audioPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        Manifest.permission.READ_MEDIA_AUDIO
+    } else {
+        Manifest.permission.READ_EXTERNAL_STORAGE
+    }
+
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            viewModel.scanLocalDeviceLibrary(context)
+        } else {
+            viewModel.postBanner("Audio permission denied — grant permission in Settings to scan local FLAC/MP3 files.")
+        }
+    }
+
+    fun requestLocalLibraryScan() {
+        val granted = ContextCompat.checkSelfPermission(context, audioPermission) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            viewModel.scanLocalDeviceLibrary(context)
+        } else {
+            audioPermissionLauncher.launch(audioPermission)
+        }
+    }
+
     LaunchedEffect(state.bannerMessage) {
         val msg = state.bannerMessage
         if (!msg.isNullOrBlank()) {
@@ -142,7 +173,7 @@ fun WaveLocalRoot(viewModel: WaveLocalViewModel) {
                     onSelectTab = viewModel::setLibraryTab,
                     onSearchChange = viewModel::setSearchQuery,
                     onToggleLosslessOnly = viewModel::setLosslessOnly,
-                    onScanLocal = { viewModel.scanLocalDeviceLibrary(context) },
+                    onScanLocal = { requestLocalLibraryScan() },
                     onPlayTrackList = { tracks, index ->
                         viewModel.playTracks(tracks, index)
                         destination = WaveDestination.NOW_PLAYING

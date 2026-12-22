@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -42,6 +43,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.wavelocal.app.viewmodel.LibraryTab
@@ -137,48 +139,121 @@ fun LibraryScreen(
             }
         }
 
+        val hasActiveFilters = state.searchQuery.isNotBlank() || state.losslessOnly
+        val onClearFilters: () -> Unit = {
+            onSearchChange("")
+            onToggleLosslessOnly(false)
+        }
+
         when (state.libraryTab) {
             LibraryTab.ALBUMS -> {
-                LazyColumn(
-                    contentPadding = PaddingValues(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    items(state.albums, key = { it.id }) { album ->
-                        AlbumCard(album = album, onClick = { onPlayAlbum(album) })
+                if (state.albums.isEmpty()) {
+                    EmptyLibraryView(
+                        hasFilters = hasActiveFilters,
+                        onClearFilters = onClearFilters,
+                        onScanLocal = onScanLocal
+                    )
+                } else {
+                    LazyColumn(
+                        contentPadding = PaddingValues(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        items(state.albums, key = { it.id }) { album ->
+                            AlbumCard(album = album, onClick = { onPlayAlbum(album) })
+                        }
                     }
                 }
             }
 
             LibraryTab.ARTISTS -> {
-                LazyColumn(
-                    contentPadding = PaddingValues(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    items(state.artists, key = { it.id }) { artist ->
-                        ArtistCard(artist = artist, onClick = { onPlayArtist(artist) })
+                if (state.artists.isEmpty()) {
+                    EmptyLibraryView(
+                        hasFilters = hasActiveFilters,
+                        onClearFilters = onClearFilters,
+                        onScanLocal = onScanLocal
+                    )
+                } else {
+                    LazyColumn(
+                        contentPadding = PaddingValues(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        items(state.artists, key = { it.id }) { artist ->
+                            ArtistCard(artist = artist, onClick = { onPlayArtist(artist) })
+                        }
                     }
                 }
             }
 
             LibraryTab.TRACKS -> {
                 val visibleTracks = state.filteredTracks
-                LazyColumn(
-                    contentPadding = PaddingValues(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    itemsIndexed(visibleTracks, key = { _, t -> t.id }) { index, track ->
-                        TrackRow(
-                            track = track,
-                            isCurrent = state.queueState.currentTrack?.id == track.id,
-                            onPlay = { onPlayTrackList(visibleTracks, index) },
-                            onEnqueueNext = { onEnqueueNext(track) }
-                        )
+                if (visibleTracks.isEmpty()) {
+                    EmptyLibraryView(
+                        hasFilters = hasActiveFilters,
+                        onClearFilters = onClearFilters,
+                        onScanLocal = onScanLocal
+                    )
+                } else {
+                    LazyColumn(
+                        contentPadding = PaddingValues(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        itemsIndexed(visibleTracks, key = { _, t -> t.id }) { index, track ->
+                            TrackRow(
+                                track = track,
+                                isCurrent = state.queueState.currentTrack?.id == track.id,
+                                onPlay = { onPlayTrackList(visibleTracks, index) },
+                                onEnqueueNext = { onEnqueueNext(track) }
+                            )
+                        }
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun EmptyLibraryView(
+    hasFilters: Boolean,
+    onClearFilters: () -> Unit,
+    onScanLocal: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Icon(
+            imageVector = Icons.Default.Audiotrack,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(48.dp)
+        )
+        Spacer(modifier = Modifier.height(12.dp))
+        Text(
+            text = if (hasFilters) "No matching tracks" else "Your library is empty",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = if (hasFilters) {
+                "Try clearing your search query or disabling the Lossless-only filter."
+            } else {
+                "Scan local device storage for FLAC/MP3 audio or sync a Navidrome server."
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
+        Spacer(modifier = Modifier.height(14.dp))
+        FilledTonalButton(onClick = if (hasFilters) onClearFilters else onScanLocal) {
+            Text(if (hasFilters) "Clear Filters" else "Scan Local Audio")
         }
     }
 }

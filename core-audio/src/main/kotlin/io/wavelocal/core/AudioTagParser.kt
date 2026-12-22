@@ -204,14 +204,14 @@ object AudioTagParser {
 
         var pos = 0
         if (hasExtendedHeader && body.size >= 4) {
-            val extSize = if (majorVersion == 4) {
-                readSynchsafeInt(body, 0)
+            val extSizeLong = if (majorVersion == 4) {
+                readSynchsafeInt(body, 0).toLong()
             } else {
                 // ID3v2.3 extended header size excludes the 4-byte size field itself.
-                4 + readUInt32BE(body, 0).toInt()
+                4L + readUInt32BE(body, 0)
             }
-            if (extSize > 0 && pos + extSize <= body.size) {
-                pos += extSize
+            if (extSizeLong > 0L && extSizeLong <= (body.size - pos).toLong()) {
+                pos += extSizeLong.toInt()
             }
         }
 
@@ -238,15 +238,16 @@ object AudioTagParser {
                 val frameId = String(body, pos, 4, StandardCharsets.ISO_8859_1)
                 if (!isValidFrameId(frameId)) break
 
-                val frameSize = if (majorVersion == 4) {
-                    readSynchsafeInt(body, pos + 4)
+                val frameSizeLong = if (majorVersion == 4) {
+                    readSynchsafeInt(body, pos + 4).toLong()
                 } else {
-                    readUInt32BE(body, pos + 4).toInt()
+                    readUInt32BE(body, pos + 4)
                 }
                 val frameFlags = ((body[pos + 8].toInt() and 0xFF) shl 8) or (body[pos + 9].toInt() and 0xFF)
                 pos += 10
 
-                if (frameSize <= 0 || pos + frameSize > body.size) break
+                if (frameSizeLong <= 0L || frameSizeLong > (body.size - pos).toLong()) break
+                val frameSize = frameSizeLong.toInt()
 
                 var framePayload = body.copyOfRange(pos, pos + frameSize)
                 pos += frameSize

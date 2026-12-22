@@ -163,6 +163,31 @@ class AudioTagParserTest {
         val unknown = AudioTagParser.parse(byteArrayOf(1, 2, 3, 4), "podcast.ogg")
         assertEquals(AudioFormat.OGG, unknown.format)
         assertNull(unknown.title)
+
+        // Malicious ID3v2.3 frame claiming 0x7FFFFFFF bytes (tests signed Int addition overflow guard)
+        val overflowFrame = ByteArrayOutputStream().apply {
+            write("ID3".toByteArray(StandardCharsets.US_ASCII))
+            write(3); write(0); write(0) // v2.3, no flags
+            write(encodeSynchsafeInt(20))
+            write("TIT2".toByteArray(StandardCharsets.ISO_8859_1))
+            write(byteArrayOf(0x7F, 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte())) // 0x7FFFFFFF
+            write(0); write(0)
+            write(ByteArray(10))
+        }.toByteArray()
+        val overflowTags = AudioTagParser.parse(overflowFrame, "malicious.mp3")
+        assertEquals(AudioFormat.MP3, overflowTags.format)
+        assertNull(overflowTags.title)
+
+        // Malicious ID3v2.3 extended header claiming 0x7FFFFFFE bytes
+        val overflowExt = ByteArrayOutputStream().apply {
+            write("ID3".toByteArray(StandardCharsets.US_ASCII))
+            write(3); write(0); write(0x40) // v2.3 + extended header flag
+            write(encodeSynchsafeInt(16))
+            write(byteArrayOf(0x7F, 0xFF.toByte(), 0xFF.toByte(), 0xFE.toByte()))
+            write(ByteArray(12))
+        }.toByteArray()
+        val extTags = AudioTagParser.parse(overflowExt, "ext_overflow.mp3")
+        assertEquals(AudioFormat.MP3, extTags.format)
     }
 
     // --- Binary Fixture Builders ---

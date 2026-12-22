@@ -1,5 +1,6 @@
 package io.wavelocal.app.data
 
+import android.content.ContentUris
 import android.content.Context
 import android.provider.MediaStore
 import io.wavelocal.core.AudioFormat
@@ -238,7 +239,7 @@ object WaveLocalCatalog {
             MediaStore.Audio.Media.TRACK,
             MediaStore.Audio.Media.YEAR,
             MediaStore.Audio.Media.DURATION,
-            MediaStore.Audio.Media.DATA
+            MediaStore.Audio.Media.DISPLAY_NAME
         )
         val selection = "${MediaStore.Audio.Media.IS_MUSIC} != 0"
         val sortOrder = "${MediaStore.Audio.Media.ALBUM} ASC, ${MediaStore.Audio.Media.TRACK} ASC"
@@ -259,24 +260,28 @@ object WaveLocalCatalog {
                 val trackCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TRACK)
                 val yearCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.YEAR)
                 val durCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
-                val dataCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
+                val displayNameCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
 
                 while (cursor.moveToNext()) {
                     val id = cursor.getLong(idCol)
-                    val path = cursor.getString(dataCol).orEmpty()
-                    val file = File(path)
-                    val parsed = if (file.exists() && file.canRead()) {
-                        runCatching { AudioTagParser.parse(file) }.getOrNull()
-                    } else {
-                        null
-                    }
+                    val displayName = cursor.getString(displayNameCol).orEmpty()
+                    val contentUri = ContentUris.withAppendedId(
+                        MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                        id
+                    )
+                    val parsed = runCatching {
+                        context.contentResolver.openInputStream(contentUri)?.use { stream ->
+                            AudioTagParser.parse(stream, displayName)
+                        }
+                    }.getOrNull()
                     val format = parsed?.format?.takeIf { it != AudioFormat.UNKNOWN }
-                        ?: AudioFormat.fromExtension(path)
+                        ?: AudioFormat.fromExtension(displayName)
+                    val fallbackTitle = displayName.substringBeforeLast('.').ifBlank { "Track $id" }
 
                     result.add(
                         Track(
                             id = "ms-$id",
-                            title = parsed?.title ?: cursor.getString(titleCol) ?: file.nameWithoutExtension,
+                            title = parsed?.title ?: cursor.getString(titleCol) ?: fallbackTitle,
                             artist = parsed?.artist ?: cursor.getString(artistCol) ?: "Unknown Artist",
                             album = parsed?.album ?: cursor.getString(albumCol) ?: "Unknown Album",
                             albumId = "ms-alb-${cursor.getLong(albumIdCol)}",
@@ -284,7 +289,7 @@ object WaveLocalCatalog {
                             year = parsed?.year ?: cursor.getInt(yearCol).takeIf { it > 0 },
                             genre = parsed?.genre,
                             durationMs = parsed?.durationMs ?: cursor.getLong(durCol).coerceAtLeast(0L),
-                            uri = path,
+                            uri = contentUri.toString(),
                             format = format,
                             sampleRateHz = parsed?.sampleRateHz,
                             bitDepth = parsed?.bitDepth,

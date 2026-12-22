@@ -258,13 +258,18 @@ private fun ServerEditorDialog(
             }
         },
         confirmButton = {
+            val trimmedUrl = baseUrl.trim()
+            val canSave = (trimmedUrl.startsWith("https://", ignoreCase = true) ||
+                trimmedUrl.startsWith("http://", ignoreCase = true)) &&
+                trimmedUrl.substringAfter("://", "").substringBefore('/').isNotBlank()
             TextButton(
+                enabled = canSave,
                 onClick = {
                     onSave(
                         initial.copy(
-                            name = name.trim().ifEmpty { baseUrl.trim() },
+                            name = name.trim().ifEmpty { trimmedUrl },
                             type = type,
-                            baseUrl = baseUrl.trim(),
+                            baseUrl = trimmedUrl,
                             username = username.trim(),
                             password = password,
                             rootPath = rootPath.trim().ifEmpty { "/" }

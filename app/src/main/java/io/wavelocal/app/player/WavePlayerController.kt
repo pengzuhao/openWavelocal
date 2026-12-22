@@ -4,7 +4,7 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.media.audiofx.Equalizer
-import android.net.Uri
+import androidx.core.net.toUri
 import io.wavelocal.core.EqualizerEngine
 import io.wavelocal.core.ReplayGainResult
 import io.wavelocal.core.Track
@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 data class PlayerPlaybackState(
@@ -64,19 +65,44 @@ class WavePlayerController(
     private var lastEqEngine: EqualizerEngine? = null
     private var currentGainLinear: Float = 1.0f
     private var progressJob: Job? = null
+    private var prepareJob: Job? = null
 
     override fun loadAndPlay(track: Track, autoPlay: Boolean) {
+        prepareJob?.cancel()
+        progressJob?.cancel()
         releasePlayerOnly()
 
-        val canPrepareNative = context != null && isResolvableMediaSource(track.uri)
-        if (canPrepareNative) {
-            val prepared = tryPrepareMediaPlayer(context!!, track, autoPlay)
-            if (prepared) {
-                startProgressLoop()
-                return
+        val ctx = context
+        val canPrepareNative = ctx != null && isResolvableMediaSource(track.uri)
+        if (canPrepareNative && ctx != null) {
+            _playbackState.value = PlayerPlaybackState(
+                activeTrack = track,
+                isPlaying = false,
+                positionMs = 0L,
+                durationMs = track.durationMs.coerceAtLeast(1_000L),
+                isHardwareAudioAttached = false,
+                hardwareEqBandCount = 0,
+                appliedVolumeLinear = currentGainLinear.coerceIn(0f, 1f),
+                statusMessage = "Loading audio stream..."
+            )
+            prepareJob = scope.launch {
+                val prepared = withContext(Dispatchers.IO) {
+                    tryPrepareMediaPlayer(ctx, track, autoPlay)
+                }
+                if (!isActive) return@launch
+                if (prepared) {
+                    startProgressLoop()
+                } else {
+                    enterPreviewFallback(track, autoPlay)
+                }
             }
+            return
         }
 
+        enterPreviewFallback(track, autoPlay)
+    }
+
+    private fun enterPreviewFallback(track: Track, autoPlay: Boolean) {
         // Fallback transport timeline for demo/catalog tracks whose backing file isn't local yet
         _playbackState.value = PlayerPlaybackState(
             activeTrack = track,
@@ -151,6 +177,7 @@ class WavePlayerController(
     }
 
     override fun release() {
+        prepareJob?.cancel()
         progressJob?.cancel()
         releasePlayerOnly()
         context?.let { WaveMediaNotificationHelper.cancelNotification(it) }
@@ -168,7 +195,7 @@ class WavePlayerController(
                 )
                 val uri = track.uri
                 when {
-                    uri.startsWith("content://") -> setDataSource(ctx, Uri.parse(uri))
+                    uri.startsWith("content://") -> setDataSource(ctx, uri.toUri())
                     uri.startsWith("http://") || uri.startsWith("https://") -> setDataSource(uri)
                     else -> setDataSource(uri)
                 }

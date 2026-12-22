@@ -144,5 +144,56 @@ class WaveLocalViewModelTest {
 
         vm.deleteServer("srv-test")
         assertFalse(vm.uiState.value.servers.any { it.id == "srv-test" })
+
+        // Invalid server URL is rejected cleanly
+        val invalid = ServerConfig(
+            id = "srv-bad",
+            name = "Bad",
+            type = ServerType.NAVIDROME_SUBSONIC,
+            baseUrl = "https://",
+            username = "u",
+            password = "secret"
+        )
+        assertFalse(vm.saveServer(invalid))
+        assertFalse(vm.uiState.value.servers.any { it.id == "srv-bad" })
+    }
+
+    @Test
+    fun `handles empty library safely and fires countdown sleep timer to pause playback`() = runTest {
+        val emptyBridge = FakePlayerBridge()
+        val emptyVm = WaveLocalViewModel(
+            playerBridge = emptyBridge,
+            ioDispatcher = testDispatcher,
+            initialTracks = emptyList()
+        )
+        advanceUntilIdle()
+        assertTrue(emptyVm.uiState.value.tracks.isEmpty())
+        assertTrue(emptyVm.uiState.value.albums.isEmpty())
+        assertTrue(emptyVm.uiState.value.artists.isEmpty())
+        emptyVm.togglePlayPause()
+        emptyVm.nextTrack(userInitiated = true)
+        emptyVm.previousTrack()
+        emptyVm.applyEqPreset("vocal_boost")
+        emptyVm.setReplayGainMode(ReplayGainMode.TRACK)
+        assertFalse(emptyVm.uiState.value.playbackState.isPlaying)
+
+        // Countdown sleep timer expires and pauses active playback
+        val bridge = FakePlayerBridge()
+        val vm = WaveLocalViewModel(playerBridge = bridge, ioDispatcher = testDispatcher)
+        advanceUntilIdle()
+        vm.togglePlayPause()
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.playbackState.isPlaying)
+
+        vm.setSleepTimerMinutes(1)
+        assertTrue(vm.uiState.value.queueState.sleepTimer.isActive)
+        assertFalse(vm.stepSleepTimerMs(30_000L))
+        assertEquals(30_000L, vm.uiState.value.queueState.sleepTimer.remainingMs)
+        assertTrue(vm.uiState.value.playbackState.isPlaying)
+
+        assertTrue(vm.stepSleepTimerMs(30_000L))
+        advanceUntilIdle()
+        assertFalse(vm.uiState.value.playbackState.isPlaying)
+        assertFalse(vm.uiState.value.queueState.sleepTimer.isActive)
     }
 }
