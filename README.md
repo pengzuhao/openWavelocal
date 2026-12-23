@@ -27,7 +27,7 @@ An open-source (MIT), ad-free native Android music player built with **Kotlin**,
 ## Project Structure
 
 ```text
-wavelocal/
+openWavelocal/
 ├── core-audio/                  # Pure Kotlin/JVM audio metadata, DSP, queue, M3U8 & server engine
 │   └── src/
 │       ├── main/kotlin/io/wavelocal/core/
