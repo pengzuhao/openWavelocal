@@ -27,5 +27,21 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <service
+            android:name=".player.WavePlaybackService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
+
+        <receiver
+            android:name=".player.WaveMediaActionReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="io.wavelocal.app.action.PLAY_PAUSE" />
+                <action android:name="io.wavelocal.app.action.NEXT" />
+                <action android:name="io.wavelocal.app.action.PREV" />
+                <action android:name="io.wavelocal.app.action.STOP" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

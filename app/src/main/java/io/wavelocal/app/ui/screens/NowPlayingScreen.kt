@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Bedtime
@@ -28,7 +29,6 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.QueueMusic
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.Shuffle
@@ -54,11 +54,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.wavelocal.app.ui.components.TrackCoverArt
 import io.wavelocal.app.viewmodel.WaveLocalUiState
 import io.wavelocal.core.RepeatMode
 import java.util.Locale
@@ -130,7 +130,7 @@ fun NowPlayingScreen(
                 }
                 IconButton(onClick = { showQueueSheet = true }) {
                     Icon(
-                        imageVector = Icons.Default.QueueMusic,
+                        imageVector = Icons.AutoMirrored.Filled.QueueMusic,
                         contentDescription = "Playback Queue",
                         tint = MaterialTheme.colorScheme.primary
                     )
@@ -140,22 +140,15 @@ fun NowPlayingScreen(
 
         Spacer(modifier = Modifier.height(14.dp))
 
-        // Album art showcase card
-        Box(
+        // Album art showcase card (embedded FLAC/ID3v2, MediaStore, Subsonic, or WebDAV cover art)
+        TrackCoverArt(
+            track = track,
+            servers = state.servers,
+            contentDescription = track.album,
             modifier = Modifier
                 .fillMaxWidth(0.78f)
                 .aspectRatio(1f)
                 .clip(RoundedCornerShape(24.dp))
-                .background(
-                    Brush.linearGradient(
-                        listOf(
-                            MaterialTheme.colorScheme.primaryContainer,
-                            MaterialTheme.colorScheme.secondaryContainer,
-                            MaterialTheme.colorScheme.surfaceVariant
-                        )
-                    )
-                ),
-            contentAlignment = Alignment.Center
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Icon(

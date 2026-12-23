@@ -54,6 +54,115 @@ object AudioTagParser {
         return ParsedAudioTags(format = fallbackFormat)
     }
 
+    /**
+     * Extracts embedded cover artwork bytes from FLAC METADATA_BLOCK_PICTURE (type 6)
+     * or ID3v2.3/2.4 APIC frames. Returns null when no embedded picture is found.
+     */
+    fun extractEmbeddedCoverArt(bytes: ByteArray): ByteArray? {
+        var offset = 0
+        if (startsWith(bytes, 0, ID3_MAGIC) && bytes.size >= 10) {
+            val majorVersion = bytes[3].toInt() and 0xFF
+            val flags = bytes[5].toInt() and 0xFF
+            val unsync = (flags and 0x80) != 0
+            val hasExtendedHeader = (flags and 0x40) != 0
+            val tagSize = readSynchsafeInt(bytes, 6)
+            val tagEnd = minOf(bytes.size, 10 + tagSize)
+            val rawTagBody = bytes.copyOfRange(10, tagEnd)
+            val body = if (unsync && majorVersion == 3) removeUnsynchronisation(rawTagBody) else rawTagBody
+            val apic = extractId3Apic(body, majorVersion, hasExtendedHeader, unsync)
+            if (apic != null && apic.isNotEmpty()) return apic
+            offset = tagEnd
+        }
+
+        if (startsWith(bytes, offset, FLAC_MAGIC)) {
+            return extractFlacPicture(bytes, offset)
+        }
+        return null
+    }
+
+    private fun extractFlacPicture(bytes: ByteArray, startOffset: Int): ByteArray? {
+        var offset = startOffset + 4
+        while (offset + 4 <= bytes.size) {
+            val blockHeader = bytes[offset].toInt() and 0xFF
+            val isLast = (blockHeader and 0x80) != 0
+            val blockType = blockHeader and 0x7F
+            val blockLength = readUInt24BE(bytes, offset + 1)
+            offset += 4
+            if (blockLength < 0 || offset + blockLength > bytes.size) break
+
+            if (blockType == 6 && blockLength >= 32) { // METADATA_BLOCK_PICTURE
+                val end = offset + blockLength
+                var pos = offset + 4 // skip picture type (4)
+                if (pos + 4 > end) break
+                val mimeLen = readUInt32BE(bytes, pos).toInt()
+                pos += 4 + mimeLen
+                if (pos + 4 > end || mimeLen < 0) break
+                val descLen = readUInt32BE(bytes, pos).toInt()
+                pos += 4 + descLen + 16 // skip description + width(4)+height(4)+depth(4)+colors(4)
+                if (pos + 4 > end || descLen < 0) break
+                val dataLen = readUInt32BE(bytes, pos).toInt()
+                pos += 4
+                if (dataLen > 0 && pos + dataLen <= end) {
+                    return bytes.copyOfRange(pos, pos + dataLen)
+                }
+            }
+            offset += blockLength
+            if (isLast) break
+        }
+        return null
+    }
+
+    private fun extractId3Apic(
+        body: ByteArray,
+        majorVersion: Int,
+        hasExtendedHeader: Boolean,
+        tagUnsync: Boolean
+    ): ByteArray? {
+        if (majorVersion != 3 && majorVersion != 4) return null
+        var pos = 0
+        if (hasExtendedHeader && body.size >= 4) {
+            val extSize = if (majorVersion == 4) readSynchsafeInt(body, 0).toLong() else 4L + readUInt32BE(body, 0)
+            if (extSize > 0 && extSize <= body.size) pos += extSize.toInt()
+        }
+        while (pos + 10 <= body.size) {
+            if (body[pos].toInt() == 0 && body[pos + 1].toInt() == 0 &&
+                body[pos + 2].toInt() == 0 && body[pos + 3].toInt() == 0
+            ) break
+            val frameId = String(body, pos, 4, StandardCharsets.ISO_8859_1)
+            if (!isValidFrameId(frameId)) break
+            val frameSizeLong = if (majorVersion == 4) readSynchsafeInt(body, pos + 4).toLong() else readUInt32BE(body, pos + 4)
+            val frameFlags = ((body[pos + 8].toInt() and 0xFF) shl 8) or (body[pos + 9].toInt() and 0xFF)
+            pos += 10
+            if (frameSizeLong <= 0L || frameSizeLong > (body.size - pos).toLong()) break
+            val frameSize = frameSizeLong.toInt()
+            var payload = body.copyOfRange(pos, pos + frameSize)
+            pos += frameSize
+
+            if (frameId == "APIC") {
+                val frameUnsync = majorVersion == 4 && ((frameFlags and 0x0002) != 0)
+                val hasDli = majorVersion == 4 && ((frameFlags and 0x0001) != 0)
+                if (hasDli && payload.size > 4) payload = payload.copyOfRange(4, payload.size)
+                if (frameUnsync || (tagUnsync && majorVersion == 4)) payload = removeUnsynchronisation(payload)
+                if (payload.size < 4) return null
+                val encoding = payload[0].toInt() and 0xFF
+                var p = 1
+                while (p < payload.size && payload[p].toInt() != 0) p++ // MIME string
+                p++ // skip null
+                if (p >= payload.size) return null
+                p++ // skip picture type byte
+                val isTwoByteNull = encoding == 1 || encoding == 2
+                val descSlice = payload.copyOfRange(p, payload.size)
+                val descNull = findNullTerminator(descSlice, isTwoByteNull)
+                if (descNull < 0) return null
+                val imgStart = p + descNull + if (isTwoByteNull) 2 else 1
+                if (imgStart < payload.size) {
+                    return payload.copyOfRange(imgStart, payload.size)
+                }
+            }
+        }
+        return null
+    }
+
     private fun parseFlac(bytes: ByteArray, startOffset: Int): ParsedAudioTags {
         var offset = startOffset + 4 // skip "fLaC"
         var sampleRateHz: Int? = null

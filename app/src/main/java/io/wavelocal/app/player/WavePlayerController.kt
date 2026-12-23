@@ -31,6 +31,7 @@ data class PlayerPlaybackState(
     val isHardwareAudioAttached: Boolean = false,
     val hardwareEqBandCount: Int = 0,
     val appliedVolumeLinear: Float = 1.0f,
+    val isDucked: Boolean = false,
     val statusMessage: String? = null
 )
 
@@ -39,21 +40,26 @@ interface PlayerBridge {
     fun loadAndPlay(track: Track, autoPlay: Boolean = true)
     fun play()
     fun pause()
+    fun stop()
     fun seekTo(positionMs: Long)
     fun applyEqualizer(engine: EqualizerEngine)
     fun applyReplayGain(result: ReplayGainResult)
+    fun setDuckMultiplier(multiplier: Float) = Unit
     fun release()
 }
 
 /**
- * Android MediaPlayer + android.media.audiofx.Equalizer playback bridge.
- * Handles local files, content:// URIs, and HTTP/HTTPS OpenSubsonic/WebDAV stream URLs,
- * and gracefully falls back to a synchronized software transport clock for offline/sample tracks
- * whose files are not yet on device storage.
+ * Android MediaPlayer + android.media.audiofx.Equalizer playback engine hosted inside
+ * [WavePlaybackService]. Supports local files, MediaStore content:// URIs, OpenSubsonic
+ * streams, and Basic-Auth-authenticated WebDAV streams, with ReplayGain + AudioFocus
+ * ducking gain coupling and honest error reporting when a media source is unreachable.
  */
 class WavePlayerController(
     private val context: Context?,
-    private val onTrackCompleted: () -> Unit = {}
+    private val onTrackCompleted: () -> Unit = {},
+    private val onRequestAudioFocus: () -> Boolean = { true },
+    private val onAbandonAudioFocus: () -> Unit = {},
+    private val requestHeadersProvider: (Track) -> Map<String, String> = { emptyMap() }
 ) : PlayerBridge {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -64,8 +70,11 @@ class WavePlayerController(
     private var hardwareEqualizer: Equalizer? = null
     private var lastEqEngine: EqualizerEngine? = null
     private var currentGainLinear: Float = 1.0f
+    private var duckMultiplier: Float = 1.0f
     private var progressJob: Job? = null
     private var prepareJob: Job? = null
+
+    private fun effectiveVolume(): Float = (currentGainLinear * duckMultiplier).coerceIn(0.0f, 1.0f)
 
     override fun loadAndPlay(track: Track, autoPlay: Boolean) {
         prepareJob?.cancel()
@@ -73,71 +82,113 @@ class WavePlayerController(
         releasePlayerOnly()
 
         val ctx = context
-        val canPrepareNative = ctx != null && isResolvableMediaSource(track.uri)
-        if (canPrepareNative && ctx != null) {
+        if (ctx == null || !isResolvableMediaSource(track.uri)) {
             _playbackState.value = PlayerPlaybackState(
                 activeTrack = track,
                 isPlaying = false,
                 positionMs = 0L,
-                durationMs = track.durationMs.coerceAtLeast(1_000L),
+                durationMs = track.durationMs.coerceAtLeast(0L),
                 isHardwareAudioAttached = false,
                 hardwareEqBandCount = 0,
-                appliedVolumeLinear = currentGainLinear.coerceIn(0f, 1f),
-                statusMessage = "Loading audio stream..."
+                appliedVolumeLinear = effectiveVolume(),
+                isDucked = duckMultiplier < 0.99f,
+                statusMessage = "Audio file not accessible: ${track.title}"
             )
-            prepareJob = scope.launch {
-                val prepared = withContext(Dispatchers.IO) {
-                    tryPrepareMediaPlayer(ctx, track, autoPlay)
-                }
-                if (!isActive) return@launch
-                if (prepared) {
-                    startProgressLoop()
-                } else {
-                    enterPreviewFallback(track, autoPlay)
-                }
-            }
             return
         }
 
-        enterPreviewFallback(track, autoPlay)
-    }
+        if (autoPlay && !onRequestAudioFocus()) {
+            _playbackState.value = PlayerPlaybackState(
+                activeTrack = track,
+                isPlaying = false,
+                positionMs = 0L,
+                durationMs = track.durationMs.coerceAtLeast(0L),
+                appliedVolumeLinear = effectiveVolume(),
+                isDucked = duckMultiplier < 0.99f,
+                statusMessage = "Waiting for audio focus"
+            )
+            return
+        }
 
-    private fun enterPreviewFallback(track: Track, autoPlay: Boolean) {
-        // Fallback transport timeline for demo/catalog tracks whose backing file isn't local yet
         _playbackState.value = PlayerPlaybackState(
             activeTrack = track,
-            isPlaying = autoPlay,
+            isPlaying = false,
             positionMs = 0L,
             durationMs = track.durationMs.coerceAtLeast(1_000L),
             isHardwareAudioAttached = false,
             hardwareEqBandCount = 0,
-            appliedVolumeLinear = currentGainLinear.coerceIn(0f, 1f),
-            statusMessage = "Catalog preview mode — add local FLAC/MP3 files or connect Navidrome to stream audio"
+            appliedVolumeLinear = effectiveVolume(),
+            isDucked = duckMultiplier < 0.99f,
+            statusMessage = "Loading audio stream..."
         )
-        updateNotification(track, autoPlay)
-        startProgressLoop()
+        prepareJob = scope.launch {
+            val prepared = withContext(Dispatchers.IO) {
+                tryPrepareMediaPlayer(ctx, track, autoPlay)
+            }
+            if (!isActive) return@launch
+            if (prepared) {
+                startProgressLoop()
+            } else {
+                onAbandonAudioFocus()
+                _playbackState.value = PlayerPlaybackState(
+                    activeTrack = track,
+                    isPlaying = false,
+                    positionMs = 0L,
+                    durationMs = track.durationMs.coerceAtLeast(0L),
+                    isHardwareAudioAttached = false,
+                    hardwareEqBandCount = 0,
+                    appliedVolumeLinear = effectiveVolume(),
+                    isDucked = duckMultiplier < 0.99f,
+                    statusMessage = "Unable to decode or reach audio stream for ${track.title}"
+                )
+            }
+        }
     }
 
     override fun play() {
         val current = _playbackState.value
         val track = current.activeTrack ?: return
-        runCatching { mediaPlayer?.start() }
-        _playbackState.update { it.copy(isPlaying = true) }
-        updateNotification(track, true)
+        val mp = mediaPlayer
+        if (mp == null || !current.isHardwareAudioAttached) {
+            loadAndPlay(track, autoPlay = true)
+            return
+        }
+        if (!onRequestAudioFocus()) {
+            _playbackState.update { it.copy(isPlaying = false, statusMessage = "Audio focus unavailable") }
+            return
+        }
+        val vol = effectiveVolume()
+        runCatching {
+            mp.setVolume(vol, vol)
+            mp.start()
+        }
+        _playbackState.update { it.copy(isPlaying = true, statusMessage = null) }
         startProgressLoop()
     }
 
     override fun pause() {
-        val current = _playbackState.value
-        val track = current.activeTrack
         runCatching {
             if (mediaPlayer?.isPlaying == true) {
                 mediaPlayer?.pause()
             }
         }
         _playbackState.update { it.copy(isPlaying = false) }
-        if (track != null) {
-            updateNotification(track, false)
+    }
+
+    override fun stop() {
+        prepareJob?.cancel()
+        progressJob?.cancel()
+        releasePlayerOnly()
+        onAbandonAudioFocus()
+        _playbackState.update {
+            it.copy(
+                isPlaying = false,
+                positionMs = 0L,
+                isHardwareAudioAttached = false,
+                hardwareEqBandCount = 0,
+                isDucked = false,
+                statusMessage = null
+            )
         }
     }
 
@@ -170,22 +221,38 @@ class WavePlayerController(
 
     override fun applyReplayGain(result: ReplayGainResult) {
         currentGainLinear = result.linearGain.coerceIn(0.0f, 1.0f)
+        val vol = effectiveVolume()
         runCatching {
-            mediaPlayer?.setVolume(currentGainLinear, currentGainLinear)
+            mediaPlayer?.setVolume(vol, vol)
         }
-        _playbackState.update { it.copy(appliedVolumeLinear = currentGainLinear) }
+        _playbackState.update { it.copy(appliedVolumeLinear = vol) }
+    }
+
+    override fun setDuckMultiplier(multiplier: Float) {
+        duckMultiplier = multiplier.coerceIn(0.05f, 1.0f)
+        val vol = effectiveVolume()
+        runCatching {
+            mediaPlayer?.setVolume(vol, vol)
+        }
+        _playbackState.update {
+            it.copy(
+                appliedVolumeLinear = vol,
+                isDucked = duckMultiplier < 0.99f
+            )
+        }
     }
 
     override fun release() {
         prepareJob?.cancel()
         progressJob?.cancel()
         releasePlayerOnly()
-        context?.let { WaveMediaNotificationHelper.cancelNotification(it) }
+        onAbandonAudioFocus()
         scope.cancel()
     }
 
     private fun tryPrepareMediaPlayer(ctx: Context, track: Track, autoPlay: Boolean): Boolean {
         return try {
+            val vol = effectiveVolume()
             val mp = MediaPlayer().apply {
                 setAudioAttributes(
                     AudioAttributes.Builder()
@@ -194,12 +261,19 @@ class WavePlayerController(
                         .build()
                 )
                 val uri = track.uri
+                val headers = requestHeadersProvider(track)
                 when {
                     uri.startsWith("content://") -> setDataSource(ctx, uri.toUri())
-                    uri.startsWith("http://") || uri.startsWith("https://") -> setDataSource(uri)
+                    uri.startsWith("http://") || uri.startsWith("https://") -> {
+                        if (headers.isNotEmpty()) {
+                            setDataSource(ctx, uri.toUri(), headers)
+                        } else {
+                            setDataSource(uri)
+                        }
+                    }
                     else -> setDataSource(uri)
                 }
-                setVolume(currentGainLinear.coerceIn(0f, 1f), currentGainLinear.coerceIn(0f, 1f))
+                setVolume(vol, vol)
                 setOnCompletionListener {
                     _playbackState.update { it.copy(isPlaying = false, positionMs = it.durationMs) }
                     onTrackCompleted()
@@ -225,10 +299,10 @@ class WavePlayerController(
                 durationMs = resolvedDuration,
                 isHardwareAudioAttached = true,
                 hardwareEqBandCount = hardwareEqualizer?.numberOfBands?.toInt() ?: 0,
-                appliedVolumeLinear = currentGainLinear.coerceIn(0f, 1f),
+                appliedVolumeLinear = vol,
+                isDucked = duckMultiplier < 0.99f,
                 statusMessage = null
             )
-            updateNotification(track, autoPlay)
             true
         } catch (_: Exception) {
             releasePlayerOnly()
@@ -248,7 +322,7 @@ class WavePlayerController(
     private fun isResolvableMediaSource(uri: String): Boolean {
         return when {
             uri.startsWith("content://") -> true
-            uri.startsWith("http://") || uri.startsWith("https://") -> !uri.contains(".example.")
+            uri.startsWith("http://") || uri.startsWith("https://") -> true
             uri.startsWith("/") -> File(uri).exists()
             else -> false
         }
@@ -266,22 +340,9 @@ class WavePlayerController(
                 if (mp != null && state.isHardwareAudioAttached) {
                     val pos = runCatching { mp.currentPosition.toLong() }.getOrDefault(state.positionMs)
                     _playbackState.update { it.copy(positionMs = pos.coerceAtLeast(0L)) }
-                } else {
-                    val nextPos = state.positionMs + 500L
-                    if (nextPos >= state.durationMs && state.durationMs > 0L) {
-                        _playbackState.update { it.copy(isPlaying = false, positionMs = state.durationMs) }
-                        onTrackCompleted()
-                    } else {
-                        _playbackState.update { it.copy(positionMs = nextPos) }
-                    }
                 }
             }
         }
-    }
-
-    private fun updateNotification(track: Track, isPlaying: Boolean) {
-        val ctx = context ?: return
-        WaveMediaNotificationHelper.notifyPlayback(ctx, track, isPlaying)
     }
 
     private fun releasePlayerOnly() {

@@ -19,12 +19,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.Album
 import androidx.compose.material.icons.filled.Audiotrack
+import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -33,6 +34,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
@@ -46,10 +48,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.wavelocal.app.ui.components.TrackCoverArt
 import io.wavelocal.app.viewmodel.LibraryTab
 import io.wavelocal.app.viewmodel.WaveLocalUiState
 import io.wavelocal.core.Album
 import io.wavelocal.core.Artist
+import io.wavelocal.core.ServerConfig
 import io.wavelocal.core.Track
 import java.util.Locale
 
@@ -60,6 +64,7 @@ fun LibraryScreen(
     onSearchChange: (String) -> Unit,
     onToggleLosslessOnly: (Boolean) -> Unit,
     onScanLocal: () -> Unit,
+    onAddServer: () -> Unit,
     onPlayTrackList: (List<Track>, Int) -> Unit,
     onPlayAlbum: (Album) -> Unit,
     onPlayArtist: (Artist) -> Unit,
@@ -151,7 +156,8 @@ fun LibraryScreen(
                     EmptyLibraryView(
                         hasFilters = hasActiveFilters,
                         onClearFilters = onClearFilters,
-                        onScanLocal = onScanLocal
+                        onScanLocal = onScanLocal,
+                        onAddServer = onAddServer
                     )
                 } else {
                     LazyColumn(
@@ -160,7 +166,12 @@ fun LibraryScreen(
                         modifier = Modifier.fillMaxSize()
                     ) {
                         items(state.albums, key = { it.id }) { album ->
-                            AlbumCard(album = album, onClick = { onPlayAlbum(album) })
+                            AlbumCard(
+                                album = album,
+                                sampleTrack = state.representativeTrackForAlbum(album),
+                                servers = state.servers,
+                                onClick = { onPlayAlbum(album) }
+                            )
                         }
                     }
                 }
@@ -171,7 +182,8 @@ fun LibraryScreen(
                     EmptyLibraryView(
                         hasFilters = hasActiveFilters,
                         onClearFilters = onClearFilters,
-                        onScanLocal = onScanLocal
+                        onScanLocal = onScanLocal,
+                        onAddServer = onAddServer
                     )
                 } else {
                     LazyColumn(
@@ -192,7 +204,8 @@ fun LibraryScreen(
                     EmptyLibraryView(
                         hasFilters = hasActiveFilters,
                         onClearFilters = onClearFilters,
-                        onScanLocal = onScanLocal
+                        onScanLocal = onScanLocal,
+                        onAddServer = onAddServer
                     )
                 } else {
                     LazyColumn(
@@ -203,6 +216,7 @@ fun LibraryScreen(
                         itemsIndexed(visibleTracks, key = { _, t -> t.id }) { index, track ->
                             TrackRow(
                                 track = track,
+                                servers = state.servers,
                                 isCurrent = state.queueState.currentTrack?.id == track.id,
                                 onPlay = { onPlayTrackList(visibleTracks, index) },
                                 onEnqueueNext = { onEnqueueNext(track) }
@@ -219,7 +233,8 @@ fun LibraryScreen(
 private fun EmptyLibraryView(
     hasFilters: Boolean,
     onClearFilters: () -> Unit,
-    onScanLocal: () -> Unit
+    onScanLocal: () -> Unit,
+    onAddServer: () -> Unit
 ) {
     Column(
         modifier = Modifier
@@ -232,11 +247,11 @@ private fun EmptyLibraryView(
             imageVector = Icons.Default.Audiotrack,
             contentDescription = null,
             tint = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.size(48.dp)
+            modifier = Modifier.size(52.dp)
         )
         Spacer(modifier = Modifier.height(12.dp))
         Text(
-            text = if (hasFilters) "No matching tracks" else "Your library is empty",
+            text = if (hasFilters) "No matching tracks" else "No audio tracks yet",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold
         )
@@ -245,21 +260,41 @@ private fun EmptyLibraryView(
             text = if (hasFilters) {
                 "Try clearing your search query or disabling the Lossless-only filter."
             } else {
-                "Scan local device storage for FLAC/MP3 audio or sync a Navidrome server."
+                "Scan local FLAC/MP3/M4A files from device storage or connect a Navidrome / WebDAV server."
             },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center
         )
-        Spacer(modifier = Modifier.height(14.dp))
-        FilledTonalButton(onClick = if (hasFilters) onClearFilters else onScanLocal) {
-            Text(if (hasFilters) "Clear Filters" else "Scan Local Audio")
+        Spacer(modifier = Modifier.height(16.dp))
+        if (hasFilters) {
+            FilledTonalButton(onClick = onClearFilters) {
+                Text("Clear Filters")
+            }
+        } else {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                FilledTonalButton(onClick = onScanLocal) {
+                    Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Scan Local Audio")
+                }
+                OutlinedButton(onClick = onAddServer) {
+                    Icon(Icons.Default.Cloud, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Add Server")
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun AlbumCard(album: Album, onClick: () -> Unit) {
+private fun AlbumCard(
+    album: Album,
+    sampleTrack: Track?,
+    servers: List<ServerConfig>,
+    onClick: () -> Unit
+) {
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -272,12 +307,13 @@ private fun AlbumCard(album: Album, onClick: () -> Unit) {
                 .padding(12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(
+            TrackCoverArt(
+                track = sampleTrack,
+                servers = servers,
+                contentDescription = album.title,
                 modifier = Modifier
                     .size(56.dp)
                     .clip(RoundedCornerShape(10.dp))
-                    .background(MaterialTheme.colorScheme.primaryContainer),
-                contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = Icons.Default.Album,
@@ -361,6 +397,7 @@ private fun ArtistCard(artist: Artist, onClick: () -> Unit) {
 @Composable
 private fun TrackRow(
     track: Track,
+    servers: List<ServerConfig>,
     isCurrent: Boolean,
     onPlay: () -> Unit,
     onEnqueueNext: () -> Unit
@@ -383,12 +420,21 @@ private fun TrackRow(
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(
-                imageVector = Icons.Default.Audiotrack,
-                contentDescription = null,
-                tint = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(22.dp)
-            )
+            TrackCoverArt(
+                track = track,
+                servers = servers,
+                contentDescription = track.album,
+                modifier = Modifier
+                    .size(42.dp)
+                    .clip(RoundedCornerShape(8.dp))
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Audiotrack,
+                    contentDescription = null,
+                    tint = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
             Spacer(modifier = Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
@@ -430,7 +476,7 @@ private fun TrackRow(
             )
             IconButton(onClick = onEnqueueNext) {
                 Icon(
-                    imageVector = Icons.Default.PlaylistAdd,
+                    imageVector = Icons.AutoMirrored.Filled.PlaylistAdd,
                     contentDescription = "Play Next"
                 )
             }

@@ -25,13 +25,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Equalizer
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.QueueMusic
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -61,6 +61,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import io.wavelocal.app.ui.components.TrackCoverArt
 import io.wavelocal.app.ui.screens.EqualizerScreen
 import io.wavelocal.app.ui.screens.LibraryScreen
 import io.wavelocal.app.ui.screens.NowPlayingScreen
@@ -74,7 +75,7 @@ enum class WaveDestination(val label: String, val icon: ImageVector) {
     LIBRARY("Library", Icons.Default.LibraryMusic),
     NOW_PLAYING("Playing", Icons.Default.GraphicEq),
     EQ("EQ Studio", Icons.Default.Equalizer),
-    PLAYLISTS("Playlists", Icons.Default.QueueMusic),
+    PLAYLISTS("Playlists", Icons.AutoMirrored.Filled.QueueMusic),
     SERVERS("Servers", Icons.Default.Cloud)
 }
 
@@ -174,6 +175,7 @@ fun WaveLocalRoot(viewModel: WaveLocalViewModel) {
                     onSearchChange = viewModel::setSearchQuery,
                     onToggleLosslessOnly = viewModel::setLosslessOnly,
                     onScanLocal = { requestLocalLibraryScan() },
+                    onAddServer = { destination = WaveDestination.SERVERS },
                     onPlayTrackList = { tracks, index ->
                         viewModel.playTracks(tracks, index)
                         destination = WaveDestination.NOW_PLAYING
@@ -235,7 +237,7 @@ fun WaveLocalRoot(viewModel: WaveLocalViewModel) {
                     onSaveServer = viewModel::saveServer,
                     onDeleteServer = viewModel::deleteServer,
                     onTestConnection = viewModel::testServerConnection,
-                    onSyncServer = viewModel::syncSubsonicServer
+                    onSyncServer = viewModel::syncServer
                 )
             }
         }
@@ -274,12 +276,13 @@ private fun MiniPlayerBar(
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Box(
+                TrackCoverArt(
+                    track = track,
+                    servers = state.servers,
+                    contentDescription = track.album,
                     modifier = Modifier
                         .size(40.dp)
                         .clip(RoundedCornerShape(8.dp))
-                        .background(MaterialTheme.colorScheme.primaryContainer),
-                    contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Default.GraphicEq,

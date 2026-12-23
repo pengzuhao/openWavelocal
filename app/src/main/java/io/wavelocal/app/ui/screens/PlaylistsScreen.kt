@@ -62,10 +62,7 @@ fun PlaylistsScreen(
             """
             #EXTM3U
             #PLAYLIST:Imported Lossless Mix
-            #EXTINF:246,Aether Ensemble - Midnight Resonator
-            /storage/emulated/0/Music/GlassHarmonics/01-midnight-resonator.flac
-            #EXTINF:218,Clara Vance - Nocturne in C#
-            /storage/emulated/0/Music/AnalogTape/01-nocturne.flac
+            # Paste #EXTINF entries and local file or stream URIs here
             """.trimIndent()
         )
     }

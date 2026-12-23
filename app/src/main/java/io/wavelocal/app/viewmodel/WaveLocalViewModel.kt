@@ -4,10 +4,14 @@ import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import io.wavelocal.app.data.InMemoryWaveStateStore
 import io.wavelocal.app.data.WaveLocalCatalog
+import io.wavelocal.app.data.WaveLocalPersistence
+import io.wavelocal.app.data.WaveStateStore
 import io.wavelocal.app.player.PlayerBridge
 import io.wavelocal.app.player.PlayerPlaybackState
-import io.wavelocal.app.player.WavePlayerController
+import io.wavelocal.app.player.WavePlaybackHost
+import io.wavelocal.app.player.WaveTransportDelegate
 import io.wavelocal.core.Album
 import io.wavelocal.core.Artist
 import io.wavelocal.core.EqualizerEngine
@@ -24,10 +28,13 @@ import io.wavelocal.core.ReplayGainTags
 import io.wavelocal.core.RepeatMode
 import io.wavelocal.core.ServerConfig
 import io.wavelocal.core.ServerType
+import io.wavelocal.core.SocketWebDavTransport
 import io.wavelocal.core.SubsonicClient
 import io.wavelocal.core.SubsonicCredentials
 import io.wavelocal.core.Track
+import io.wavelocal.core.WavePersistedSnapshot
 import io.wavelocal.core.WebDavClient
+import io.wavelocal.core.WebDavTransport
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -108,37 +115,93 @@ data class WaveLocalUiState(
                 )
             }
             .sortedBy { it.name }
+
+    fun representativeTrackForAlbum(album: Album): Track? =
+        tracks.firstOrNull { it.albumId == album.id }
+            ?: tracks.firstOrNull { it.album == album.title && it.albumArtist == album.artist }
 }
 
 class WaveLocalViewModel(
     private val playerBridge: PlayerBridge,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    initialTracks: List<Track> = WaveLocalCatalog.starterTracks()
+    private val stateStore: WaveStateStore = InMemoryWaveStateStore(),
+    private val webDavTransport: WebDavTransport = SocketWebDavTransport(),
+    private val registerWithPlaybackHost: Boolean = false,
+    initialTracks: List<Track>? = null
 ) : ViewModel() {
 
     private val queue = PlaybackQueue()
-    private val equalizer = EqualizerEngine()
+    private val equalizer: EqualizerEngine
     private var sleepTimerJob: Job? = null
 
-    private val _uiState = MutableStateFlow(
-        WaveLocalUiState(
-            tracks = initialTracks,
-            playlists = WaveLocalCatalog.starterPlaylists(initialTracks),
-            servers = WaveLocalCatalog.starterServers(),
-            equalizerState = equalizer.state
-        )
-    )
-    val uiState: StateFlow<WaveLocalUiState> = _uiState.asStateFlow()
+    private val _uiState: MutableStateFlow<WaveLocalUiState>
+    val uiState: StateFlow<WaveLocalUiState>
 
     init {
-        if (initialTracks.isNotEmpty()) {
-            queue.setQueue(initialTracks, startIndex = 0)
-            val first = queue.state.currentTrack
-            _uiState.update { it.copy(queueState = queue.state) }
-            if (first != null) {
-                recomputeAndApplyDsp(first)
-                playerBridge.loadAndPlay(first, autoPlay = false)
+        val restored = stateStore.loadSnapshot()
+
+        val initialEqState = if (restored != null) {
+            EqualizerState(
+                enabled = restored.equalizerEnabled,
+                preampDb = EqualizerEngine.clampGain(restored.equalizerPreampDb),
+                autoPreampHeadroom = restored.equalizerAutoHeadroom,
+                bands = EqualizerEngine.defaultBands(restored.equalizerBandGainsDb),
+                activePresetId = restored.activeEqPresetId,
+                customPresets = restored.customEqPresets
+            )
+        } else {
+            EqualizerState()
+        }
+        equalizer = EqualizerEngine(initialEqState)
+
+        val resolvedTracks = initialTracks ?: restored?.libraryTracks ?: emptyList()
+        val resolvedPlaylists = restored?.playlists ?: emptyList()
+        val resolvedServers = restored?.servers ?: emptyList()
+        val resolvedRgSettings = restored?.replayGainSettings ?: ReplayGainSettings()
+
+        if (restored != null && restored.queueTracks.isNotEmpty()) {
+            val startIdx = restored.queueCurrentIndex.coerceIn(0, restored.queueTracks.lastIndex)
+            queue.setQueue(restored.queueTracks, startIndex = startIdx, preserveShuffle = restored.queueIsShuffled)
+            queue.setRepeatMode(restored.queueRepeatMode)
+        } else if (resolvedTracks.isNotEmpty()) {
+            queue.setQueue(resolvedTracks, startIndex = 0)
+        }
+
+        _uiState = MutableStateFlow(
+            WaveLocalUiState(
+                tracks = resolvedTracks,
+                playlists = resolvedPlaylists,
+                servers = resolvedServers,
+                queueState = queue.state,
+                equalizerState = equalizer.state,
+                replayGainSettings = resolvedRgSettings
+            )
+        )
+        uiState = _uiState.asStateFlow()
+
+        if (registerWithPlaybackHost) {
+            WavePlaybackHost.attachTransportDelegate(
+                object : WaveTransportDelegate {
+                    override fun onTogglePlayPause() = togglePlayPause()
+                    override fun onPlay() = play()
+                    override fun onPause() = pause()
+                    override fun onNextTrack(userInitiated: Boolean) = nextTrack(userInitiated)
+                    override fun onPreviousTrack() = previousTrack()
+                    override fun onSeekTo(positionMs: Long) = seekTo(positionMs)
+                    override fun onStopPlayback() = stopPlayback()
+                    override fun currentServers(): List<ServerConfig> = _uiState.value.servers
+                }
+            )
+        }
+
+        val initialTrack = queue.state.currentTrack
+        if (initialTrack != null) {
+            recomputeAndApplyDsp(initialTrack)
+            if (playerBridge.playbackState.value.activeTrack == null) {
+                playerBridge.loadAndPlay(initialTrack, autoPlay = false)
             }
+        } else {
+            recomputeAndApplyDsp(null)
         }
 
         viewModelScope.launch {
@@ -146,6 +209,31 @@ class WaveLocalViewModel(
                 _uiState.update { it.copy(playbackState = playback) }
             }
         }
+    }
+
+    // --- Persistence ---
+
+    private fun persistNow() {
+        val state = _uiState.value
+        val q = queue.state
+        val eq = equalizer.state
+        val snapshot = WavePersistedSnapshot(
+            servers = state.servers,
+            playlists = state.playlists,
+            libraryTracks = state.tracks,
+            equalizerEnabled = eq.enabled,
+            equalizerPreampDb = eq.preampDb,
+            equalizerAutoHeadroom = eq.autoPreampHeadroom,
+            equalizerBandGainsDb = eq.bands.map { it.gainDb },
+            activeEqPresetId = eq.activePresetId,
+            customEqPresets = eq.customPresets,
+            replayGainSettings = state.replayGainSettings,
+            queueTracks = q.orderedTracks,
+            queueCurrentIndex = q.currentOrderIndex,
+            queueIsShuffled = q.isShuffled,
+            queueRepeatMode = q.repeatMode
+        )
+        stateStore.saveSnapshot(snapshot)
     }
 
     // --- Library & Scanning ---
@@ -177,7 +265,7 @@ class WaveLocalViewModel(
             }
             if (scanned.isEmpty()) {
                 _uiState.update {
-                    it.copy(bannerMessage = "No local audio files found in MediaStore; keeping starter lossless catalog.")
+                    it.copy(bannerMessage = "No local audio files found in MediaStore. Copy FLAC/MP3 files to Music/ or add a media server.")
                 }
             } else {
                 _uiState.update { state ->
@@ -187,6 +275,7 @@ class WaveLocalViewModel(
                         bannerMessage = "Scanned ${scanned.size} local audio tracks via AudioTagParser."
                     )
                 }
+                persistNow()
             }
         }
     }
@@ -200,6 +289,7 @@ class WaveLocalViewModel(
         _uiState.update { it.copy(queueState = qState) }
         recomputeAndApplyDsp(active)
         playerBridge.loadAndPlay(active, autoPlay = true)
+        persistNow()
     }
 
     fun playAlbum(album: Album) {
@@ -222,14 +312,33 @@ class WaveLocalViewModel(
                 bannerMessage = "Queued \"${track.title}\" next"
             )
         }
+        persistNow()
+    }
+
+    fun play() {
+        val playback = _uiState.value.playbackState
+        if (playback.activeTrack == null) {
+            val current = queue.state.currentTrack ?: _uiState.value.tracks.firstOrNull() ?: return
+            if (queue.state.isEmpty) {
+                queue.setQueue(_uiState.value.tracks, startIndex = 0)
+                _uiState.update { it.copy(queueState = queue.state) }
+            }
+            recomputeAndApplyDsp(current)
+            playerBridge.loadAndPlay(current, autoPlay = true)
+            persistNow()
+            return
+        }
+        playerBridge.play()
+    }
+
+    fun pause() {
+        playerBridge.pause()
     }
 
     fun togglePlayPause() {
         val playback = _uiState.value.playbackState
         if (playback.activeTrack == null) {
-            val current = queue.state.currentTrack ?: _uiState.value.tracks.firstOrNull() ?: return
-            recomputeAndApplyDsp(current)
-            playerBridge.loadAndPlay(current, autoPlay = true)
+            play()
             return
         }
         if (playback.isPlaying) {
@@ -237,6 +346,14 @@ class WaveLocalViewModel(
         } else {
             playerBridge.play()
         }
+    }
+
+    fun stopPlayback() {
+        sleepTimerJob?.cancel()
+        sleepTimerJob = null
+        queue.cancelSleepTimer()
+        playerBridge.stop()
+        _uiState.update { it.copy(queueState = queue.state) }
     }
 
     fun seekTo(positionMs: Long) {
@@ -252,6 +369,7 @@ class WaveLocalViewModel(
         } else {
             playerBridge.pause()
         }
+        persistNow()
     }
 
     fun previousTrack() {
@@ -264,6 +382,7 @@ class WaveLocalViewModel(
             recomputeAndApplyDsp(prev)
             playerBridge.loadAndPlay(prev, autoPlay = true)
         }
+        persistNow()
     }
 
     fun jumpToQueueIndex(orderIndex: Int) {
@@ -271,6 +390,7 @@ class WaveLocalViewModel(
         _uiState.update { it.copy(queueState = queue.state) }
         recomputeAndApplyDsp(target)
         playerBridge.loadAndPlay(target, autoPlay = true)
+        persistNow()
     }
 
     fun removeFromQueue(orderIndex: Int) {
@@ -284,11 +404,13 @@ class WaveLocalViewModel(
         } else if (after == null) {
             playerBridge.pause()
         }
+        persistNow()
     }
 
     fun moveQueueItem(fromIndex: Int, toIndex: Int) {
         val updated = queue.move(fromIndex, toIndex)
         _uiState.update { it.copy(queueState = updated) }
+        persistNow()
     }
 
     fun toggleShuffle(seed: Long = PlaybackQueue.DEFAULT_SHUFFLE_SEED) {
@@ -296,11 +418,13 @@ class WaveLocalViewModel(
         val updated = queue.setShuffle(nextEnabled, seed = seed)
         _uiState.update { it.copy(queueState = updated) }
         updated.currentTrack?.let { recomputeAndApplyDsp(it) }
+        persistNow()
     }
 
     fun cycleRepeatMode() {
         val updated = queue.cycleRepeatMode()
         _uiState.update { it.copy(queueState = updated) }
+        persistNow()
     }
 
     fun setSleepTimerMinutes(minutes: Int) {
@@ -370,30 +494,35 @@ class WaveLocalViewModel(
         val eqState = equalizer.setEnabled(enabled)
         _uiState.update { it.copy(equalizerState = eqState) }
         applyDspNow()
+        persistNow()
     }
 
     fun setAutoPreampHeadroom(enabled: Boolean) {
         val eqState = equalizer.setAutoPreampHeadroom(enabled)
         _uiState.update { it.copy(equalizerState = eqState) }
         applyDspNow()
+        persistNow()
     }
 
     fun setEqPreampDb(gainDb: Float) {
         val eqState = equalizer.setPreampDb(gainDb)
         _uiState.update { it.copy(equalizerState = eqState) }
         applyDspNow()
+        persistNow()
     }
 
     fun setEqBandGain(bandIndex: Int, gainDb: Float) {
         val eqState = equalizer.setBandGain(bandIndex, gainDb)
         _uiState.update { it.copy(equalizerState = eqState) }
         applyDspNow()
+        persistNow()
     }
 
     fun applyEqPreset(presetId: String) {
         val eqState = equalizer.applyPreset(presetId)
         _uiState.update { it.copy(equalizerState = eqState) }
         applyDspNow()
+        persistNow()
     }
 
     fun saveCustomEqPreset(name: String) {
@@ -404,11 +533,13 @@ class WaveLocalViewModel(
                 bannerMessage = "Saved custom EQ preset \"$name\""
             )
         }
+        persistNow()
     }
 
     fun deleteCustomEqPreset(presetId: String) {
         val eqState = equalizer.deleteCustomPreset(presetId)
         _uiState.update { it.copy(equalizerState = eqState) }
+        persistNow()
     }
 
     fun setReplayGainMode(mode: ReplayGainMode) {
@@ -416,6 +547,7 @@ class WaveLocalViewModel(
             it.copy(replayGainSettings = it.replayGainSettings.copy(mode = mode))
         }
         applyDspNow()
+        persistNow()
     }
 
     fun setReplayGainPreventClipping(prevent: Boolean) {
@@ -423,6 +555,7 @@ class WaveLocalViewModel(
             it.copy(replayGainSettings = it.replayGainSettings.copy(preventClipping = prevent))
         }
         applyDspNow()
+        persistNow()
     }
 
     fun setReplayGainPreampDb(preampDb: Float) {
@@ -430,6 +563,7 @@ class WaveLocalViewModel(
             it.copy(replayGainSettings = it.replayGainSettings.copy(preampWithRgDb = preampDb.coerceIn(-12f, 12f)))
         }
         applyDspNow()
+        persistNow()
     }
 
     private fun applyDspNow() {
@@ -484,6 +618,7 @@ class WaveLocalViewModel(
                 bannerMessage = "Imported playlist \"${playlist.name}\" (${playlist.tracks.size} tracks)"
             )
         }
+        persistNow()
         return playlist
     }
 
@@ -502,6 +637,7 @@ class WaveLocalViewModel(
                 bannerMessage = "Saved playlist \"$cleanName\""
             )
         }
+        persistNow()
     }
 
     // --- Navidrome / OpenSubsonic & WebDAV Servers ---
@@ -528,6 +664,7 @@ class WaveLocalViewModel(
                 bannerMessage = "Saved ${cleanConfig.type.label} server \"${cleanConfig.name}\""
             )
         }
+        persistNow()
         return true
     }
 
@@ -538,6 +675,7 @@ class WaveLocalViewModel(
                 serverStatuses = state.serverStatuses - serverId
             )
         }
+        persistNow()
     }
 
     fun testServerConnection(config: ServerConfig) {
@@ -562,7 +700,7 @@ class WaveLocalViewModel(
                             "Connected ($kind ${ping.serverVersion})"
                         }
                         ServerType.WEBDAV -> {
-                            val ok = WebDavClient.testConnection(config)
+                            val ok = WebDavClient.testConnection(config, transport = webDavTransport)
                             if (ok) "Connected (WebDAV ready)" else "WebDAV returned non-2xx status"
                         }
                     }
@@ -576,41 +714,53 @@ class WaveLocalViewModel(
         }
     }
 
-    fun syncSubsonicServer(config: ServerConfig) {
-        if (config.type != ServerType.NAVIDROME_SUBSONIC) {
-            testServerConnection(config)
-            return
-        }
+    /**
+     * Synchronizes remote tracks for both Navidrome/OpenSubsonic (getAlbumList2 + getAlbum)
+     * and WebDAV (RFC 4918 PROPFIND recursive audio directory discovery).
+     */
+    fun syncServer(config: ServerConfig) {
         viewModelScope.launch {
+            val startMsg = when (config.type) {
+                ServerType.NAVIDROME_SUBSONIC -> "Syncing Subsonic albums..."
+                ServerType.WEBDAV -> "Syncing WebDAV directory via PROPFIND..."
+            }
             _uiState.update {
-                it.copy(serverStatuses = it.serverStatuses + (config.id to "Syncing albums..."))
+                it.copy(serverStatuses = it.serverStatuses + (config.id to startMsg))
             }
             val result = withContext(ioDispatcher) {
                 runCatching {
-                    val client = SubsonicClient(
-                        SubsonicCredentials(
-                            baseUrl = config.baseUrl,
-                            username = config.username,
-                            password = config.password,
-                            serverId = config.id
-                        )
-                    )
-                    val albums = client.getAlbumList2(type = "newest", size = 20)
-                    val fetchedTracks = albums.flatMap { alb ->
-                        runCatching { client.getAlbum(alb.id).tracks }.getOrDefault(emptyList())
+                    when (config.type) {
+                        ServerType.NAVIDROME_SUBSONIC -> {
+                            val client = SubsonicClient(
+                                SubsonicCredentials(
+                                    baseUrl = config.baseUrl,
+                                    username = config.username,
+                                    password = config.password,
+                                    serverId = config.id
+                                )
+                            )
+                            val albums = client.getAlbumList2(type = "newest", size = 20)
+                            albums.flatMap { alb ->
+                                runCatching { client.getAlbum(alb.id).tracks }.getOrDefault(emptyList())
+                            }
+                        }
+                        ServerType.WEBDAV -> {
+                            WebDavClient.syncAudioTracks(config = config, transport = webDavTransport)
+                        }
                     }
-                    fetchedTracks
                 }
             }
             result.onSuccess { remoteTracks ->
                 _uiState.update { state ->
-                    val merged = (state.tracks + remoteTracks).distinctBy { it.id }
+                    val retained = state.tracks.filterNot { it.serverId == config.id }
+                    val merged = (retained + remoteTracks).distinctBy { it.uri }
                     state.copy(
                         tracks = merged,
                         serverStatuses = state.serverStatuses + (config.id to "Synced ${remoteTracks.size} tracks"),
                         bannerMessage = "Synced ${remoteTracks.size} tracks from ${config.name}"
                     )
                 }
+                persistNow()
             }.onFailure { err ->
                 _uiState.update { state ->
                     state.copy(
@@ -620,6 +770,8 @@ class WaveLocalViewModel(
             }
         }
     }
+
+    fun syncSubsonicServer(config: ServerConfig) = syncServer(config)
 
     private fun sanitizeErrorMessage(raw: String): String =
         raw.replace(Regex("""([?&](?:p|t|s|password|token)=)[^&\s]+""", RegexOption.IGNORE_CASE), "$1***")
@@ -635,13 +787,14 @@ class WaveLocalViewModel(
     class Factory(private val appContext: Context) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            lateinit var vm: WaveLocalViewModel
-            val controller = WavePlayerController(
-                context = appContext.applicationContext,
-                onTrackCompleted = { vm.nextTrack(userInitiated = false) }
-            )
-            vm = WaveLocalViewModel(playerBridge = controller)
-            return vm as T
+            val appCtx = appContext.applicationContext
+            val persistence = WaveLocalPersistence(appCtx)
+            val serviceBridge = WavePlaybackHost.createServiceBridge(appCtx)
+            return WaveLocalViewModel(
+                playerBridge = serviceBridge,
+                stateStore = persistence,
+                registerWithPlaybackHost = true
+            ) as T
         }
     }
 }
