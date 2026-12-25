@@ -75,8 +75,14 @@ class SocketWebDavTransport(
         extraHeaders: Map<String, String>,
         requestBody: ByteArray?
     ): WebDavHttpResponse {
+        require(method.isNotEmpty() && method.all { it in 'A'..'Z' || it == '-' }) {
+            "Invalid HTTP method: $method"
+        }
         val uri = URI(url)
         val scheme = uri.scheme?.lowercase() ?: throw IllegalArgumentException("Missing scheme in $url")
+        if (scheme != "http" && scheme != "https") {
+            throw IllegalArgumentException("Unsupported WebDAV URL scheme: $scheme")
+        }
         val host = uri.host ?: throw IllegalArgumentException("Missing host in $url")
         val isHttps = scheme == "https"
         val port = if (uri.port > 0) uri.port else if (isHttps) 443 else 80
@@ -84,6 +90,17 @@ class SocketWebDavTransport(
             append(uri.rawPath?.takeIf { it.isNotEmpty() } ?: "/")
             if (!uri.rawQuery.isNullOrEmpty()) {
                 append("?").append(uri.rawQuery)
+            }
+        }
+        require(!path.contains('\r') && !path.contains('\n')) { "Invalid CRLF in WebDAV request path" }
+        if (!authHeader.isNullOrBlank()) {
+            require(!authHeader.contains('\r') && !authHeader.contains('\n')) {
+                "Invalid CRLF in WebDAV Authorization header"
+            }
+        }
+        extraHeaders.forEach { (k, v) ->
+            require(!k.contains('\r') && !k.contains('\n') && !v.contains('\r') && !v.contains('\n')) {
+                "Invalid CRLF in WebDAV HTTP header"
             }
         }
         val hostHeader = if ((isHttps && port == 443) || (!isHttps && port == 80)) host else "$host:$port"
@@ -140,9 +157,13 @@ class SocketWebDavTransport(
             val statusCode = statusLine.split(' ').getOrNull(1)?.toIntOrNull() ?: 0
 
             val headers = linkedMapOf<String, String>()
+            var headerCount = 0
             while (true) {
                 val line = readAsciiLine(input) ?: break
                 if (line.isEmpty()) break
+                if (++headerCount > MAX_HEADER_COUNT) {
+                    throw IllegalStateException("HTTP response exceeds max header count ($MAX_HEADER_COUNT)")
+                }
                 val colon = line.indexOf(':')
                 if (colon > 0) {
                     val key = line.substring(0, colon).trim().lowercase()
@@ -168,7 +189,12 @@ class SocketWebDavTransport(
         if (b == -1) return null
         while (b != -1) {
             if (b == '\n'.code) break
-            if (b != '\r'.code) buf.write(b)
+            if (b != '\r'.code) {
+                if (buf.size() >= MAX_HEADER_LINE_BYTES) {
+                    throw IllegalStateException("HTTP header line exceeds max length ($MAX_HEADER_LINE_BYTES bytes)")
+                }
+                buf.write(b)
+            }
             b = input.read()
         }
         return String(buf.toByteArray(), StandardCharsets.US_ASCII)
@@ -192,7 +218,14 @@ class SocketWebDavTransport(
         val out = ByteArrayOutputStream()
         while (out.size() < MAX_RESPONSE_BYTES) {
             val sizeLine = readAsciiLine(input)?.substringBefore(';')?.trim() ?: break
-            val chunkSize = sizeLine.toIntOrNull(16) ?: break
+            if (sizeLine.isEmpty() || sizeLine.startsWith("-") || sizeLine.startsWith("+")) {
+                throw IllegalStateException("Invalid HTTP chunk size: $sizeLine")
+            }
+            val chunkSize = sizeLine.toIntOrNull(16)
+                ?: throw IllegalStateException("Malformed HTTP chunk size: $sizeLine")
+            if (chunkSize < 0) {
+                throw IllegalStateException("Negative HTTP chunk size: $chunkSize")
+            }
             if (chunkSize == 0) break
             var remaining = chunkSize
             val buf = ByteArray(minOf(8192, chunkSize))
@@ -223,6 +256,8 @@ class SocketWebDavTransport(
 
     companion object {
         private const val MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+        private const val MAX_HEADER_LINE_BYTES = 16 * 1024
+        private const val MAX_HEADER_COUNT = 256
     }
 }
 
@@ -278,19 +313,63 @@ object WebDavClient {
 
     fun resolveAudioUrl(baseUrl: String, href: String): String {
         val base = URI(baseUrl.trim().trimEnd('/') + "/")
-        return base.resolve(href.trim()).toString()
+        val unescapedHref = decodeBasicXmlEntities(href.trim())
+        return base.resolve(unescapedHref).toString()
     }
 
+    /**
+     * Verifies [candidateUrl] shares exact scheme, host (case-insensitive), and effective port
+     * with [originUrl], preventing cross-origin credential leakage on WebDAV Basic Auth requests.
+     */
+    fun isSameOrigin(originUrl: String, candidateUrl: String): Boolean {
+        return runCatching {
+            val origin = URI(originUrl.trim())
+            val candidate = URI(candidateUrl.trim())
+            val oScheme = origin.scheme?.lowercase() ?: return@runCatching false
+            val cScheme = candidate.scheme?.lowercase() ?: return@runCatching false
+            if (oScheme != cScheme) return@runCatching false
+            val oHost = origin.host?.lowercase() ?: return@runCatching false
+            val cHost = candidate.host?.lowercase() ?: return@runCatching false
+            if (oHost != cHost) return@runCatching false
+            effectivePort(oScheme, origin.port) == effectivePort(cScheme, candidate.port)
+        }.getOrDefault(false)
+    }
+
+    private fun effectivePort(scheme: String, port: Int): Int = when {
+        port > 0 -> port
+        scheme == "https" -> 443
+        scheme == "http" -> 80
+        else -> -1
+    }
+
+    private fun rejectXxePayload(xml: String) {
+        if (xml.contains("<!DOCTYPE", ignoreCase = true) || xml.contains("<!ENTITY", ignoreCase = true)) {
+            throw SecurityException("Blocked XML DOCTYPE/ENTITY declaration (XXE protection)")
+        }
+    }
+
+    private fun decodeBasicXmlEntities(value: String): String = value
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+
     fun parsePropfindAudioEntries(xml: String, baseUrl: String): List<WebDavAudioEntry> {
+        rejectXxePayload(xml)
         val entries = mutableListOf<WebDavAudioEntry>()
         for (match in RESPONSE_REGEX.findAll(xml)) {
             val block = match.groupValues[1]
             val rawHref = HREF_REGEX.find(block)?.groupValues?.get(1)?.trim() ?: continue
             if (rawHref.endsWith("/") || COLLECTION_REGEX.containsMatchIn(block)) continue
 
+            val resolvedHref = runCatching { resolveAudioUrl(baseUrl, rawHref) }.getOrNull() ?: continue
+            if (!isSameOrigin(baseUrl, resolvedHref)) continue
+
+            val unescapedHref = decodeBasicXmlEntities(rawHref)
             val decodedPath = runCatching {
-                URLDecoder.decode(rawHref, StandardCharsets.UTF_8.name())
-            }.getOrDefault(rawHref)
+                URLDecoder.decode(unescapedHref.replace("+", "%2B"), StandardCharsets.UTF_8.name())
+            }.getOrDefault(unescapedHref)
             val fileName = decodedPath.substringAfterLast('/')
             val format = AudioFormat.fromExtension(fileName)
             if (format !in AUDIO_FORMATS) continue
@@ -300,7 +379,7 @@ object WebDavClient {
             val length = LEN_REGEX.find(block)?.groupValues?.get(1)?.toLongOrNull()
             entries.add(
                 WebDavAudioEntry(
-                    href = resolveAudioUrl(baseUrl, rawHref),
+                    href = resolvedHref,
                     displayName = fileName.substringBeforeLast('.'),
                     format = format,
                     contentLengthBytes = length,
@@ -312,6 +391,7 @@ object WebDavClient {
     }
 
     fun parsePropfindSubdirectories(xml: String, baseUrl: String, currentDirUrl: String): List<String> {
+        rejectXxePayload(xml)
         val normalizedCurrent = normalizeDirUrl(currentDirUrl)
         val subdirs = mutableListOf<String>()
         for (match in RESPONSE_REGEX.findAll(xml)) {
@@ -319,7 +399,9 @@ object WebDavClient {
             val rawHref = HREF_REGEX.find(block)?.groupValues?.get(1)?.trim() ?: continue
             val isDir = rawHref.endsWith("/") || COLLECTION_REGEX.containsMatchIn(block)
             if (!isDir) continue
-            val resolved = normalizeDirUrl(resolveAudioUrl(baseUrl, rawHref))
+            val resolvedRaw = runCatching { resolveAudioUrl(baseUrl, rawHref) }.getOrNull() ?: continue
+            if (!isSameOrigin(baseUrl, resolvedRaw)) continue
+            val resolved = normalizeDirUrl(resolvedRaw)
             if (resolved != normalizedCurrent && resolved.startsWith(normalizedCurrent)) {
                 subdirs.add(resolved)
             }
@@ -328,16 +410,20 @@ object WebDavClient {
     }
 
     fun parsePropfindCoverArtUrl(xml: String, baseUrl: String): String? {
+        rejectXxePayload(xml)
         for (match in RESPONSE_REGEX.findAll(xml)) {
             val block = match.groupValues[1]
             val rawHref = HREF_REGEX.find(block)?.groupValues?.get(1)?.trim() ?: continue
             if (rawHref.endsWith("/")) continue
+            val resolvedHref = runCatching { resolveAudioUrl(baseUrl, rawHref) }.getOrNull() ?: continue
+            if (!isSameOrigin(baseUrl, resolvedHref)) continue
+            val unescapedHref = decodeBasicXmlEntities(rawHref)
             val decoded = runCatching {
-                URLDecoder.decode(rawHref, StandardCharsets.UTF_8.name())
-            }.getOrDefault(rawHref)
+                URLDecoder.decode(unescapedHref.replace("+", "%2B"), StandardCharsets.UTF_8.name())
+            }.getOrDefault(unescapedHref)
             val fileName = decoded.substringAfterLast('/').lowercase()
             if (fileName in COVER_FILE_NAMES) {
-                return resolveAudioUrl(baseUrl, rawHref)
+                return resolvedHref
             }
         }
         return null

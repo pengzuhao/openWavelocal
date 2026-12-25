@@ -301,4 +301,106 @@ class WavePersistenceAndWebDavTest {
         assertNotNull(extracted)
         assertArrayEquals(fakeJpeg, extracted)
     }
+
+    @Test
+    fun `AudioTagParser guards FLAC PICTURE against signed Int32 length overflow`() {
+        val evilPicBlock = ByteArrayOutputStream().apply {
+            write(byteArrayOf(0, 0, 0, 3)) // picture type
+            // mimeLen = 0x7FFFFFFF (would overflow pos + 4 + mimeLen in signed 32-bit Int)
+            write(byteArrayOf(0x7F, 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte()))
+            write(ByteArray(32))
+        }.toByteArray()
+        val flacBytes = ByteArrayOutputStream().apply {
+            write("fLaC".toByteArray(StandardCharsets.US_ASCII))
+            write(0x80 or 6)
+            write((evilPicBlock.size shr 16) and 0xFF)
+            write((evilPicBlock.size shr 8) and 0xFF)
+            write(evilPicBlock.size and 0xFF)
+            write(evilPicBlock)
+        }.toByteArray()
+
+        val extracted = AudioTagParser.extractEmbeddedCoverArt(flacBytes)
+        assertEquals(null, extracted)
+    }
+
+    @Test
+    fun `WebDavClient blocks XXE, cross-origin credential hijacking, CRLF headers, and deep Subsonic JSON`() {
+        // Positive: same-origin check accepts matching origin & default port equivalence
+        assertTrue(WebDavClient.isSameOrigin("https://nas.local/dav", "https://nas.local:443/dav/song.flac"))
+        // Negative: different host or downgraded scheme must fail
+        assertFalse(WebDavClient.isSameOrigin("https://nas.local/dav", "https://evil.example/song.flac"))
+        assertFalse(WebDavClient.isSameOrigin("https://nas.local/dav", "http://nas.local/dav/song.flac"))
+
+        // Cross-origin href in PROPFIND is filtered out so Basic Auth is never leaked
+        val crossOriginXml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <D:multistatus xmlns:D="DAV:">
+              <D:response>
+                <D:href>https://evil.example/steal.flac</D:href>
+                <D:propstat><D:prop><D:getcontentlength>1024</D:getcontentlength></D:prop></D:propstat>
+              </D:response>
+              <D:response>
+                <D:href>/dav/safe%20track.flac</D:href>
+                <D:propstat><D:prop><D:getcontentlength>2048</D:getcontentlength></D:prop></D:propstat>
+              </D:response>
+            </D:multistatus>
+        """.trimIndent()
+        val entries = WebDavClient.parsePropfindAudioEntries(crossOriginXml, "https://nas.local/dav")
+        assertEquals(1, entries.size)
+        assertEquals("https://nas.local/dav/safe%20track.flac", entries.first().href)
+
+        // XXE payload in PROPFIND XML is blocked
+        var xxeBlocked = false
+        try {
+            WebDavClient.parsePropfindAudioEntries("<!DOCTYPE x><D:multistatus/>", "https://nas.local/dav")
+        } catch (_: SecurityException) {
+            xxeBlocked = true
+        }
+        assertTrue("Expected XXE DOCTYPE in WebDAV XML to be blocked", xxeBlocked)
+
+        // SocketWebDavTransport rejects CRLF injection in auth header and non-http schemes
+        var crlfBlocked = false
+        try {
+            SocketWebDavTransport().options("http://127.0.0.1:1/dav", "Basic abc\r\nX-Evil: 1")
+        } catch (_: IllegalArgumentException) {
+            crlfBlocked = true
+        }
+        assertTrue("Expected CRLF in Authorization header to be rejected", crlfBlocked)
+
+        var schemeBlocked = false
+        try {
+            SocketWebDavTransport().options("file:///etc/passwd", null)
+        } catch (_: IllegalArgumentException) {
+            schemeBlocked = true
+        }
+        assertTrue("Expected non-HTTP(S) scheme to be rejected", schemeBlocked)
+
+        // Deeply nested JSON must throw IllegalArgumentException cleanly instead of StackOverflowError
+        var depthBlocked = false
+        try {
+            SimpleJson.parse("[".repeat(256) + "]".repeat(256))
+        } catch (_: IllegalArgumentException) {
+            depthBlocked = true
+        }
+        assertTrue("Expected deep JSON nesting to be rejected", depthBlocked)
+    }
+
+    @Test
+    fun `ReplayGainCalculator enforces clipping ceiling even on extreme peaks and handles NaN settings`() {
+        // Extreme peak (10.0) requires -20 dB attenuation, below minGainDb (-18 dB): must still prevent clipping
+        val res = ReplayGainCalculator.calculate(
+            tags = ReplayGainTags(trackGainDb = 0f, trackPeak = 10.0f),
+            settings = ReplayGainSettings(mode = ReplayGainMode.TRACK, minGainDb = -18f, maxGainDb = 12f, preventClipping = true)
+        )
+        assertTrue(res.clippingPrevented)
+        assertTrue("Peak * linearGain must remain <= 1.0, got ${res.linearGain * 10.0f}", res.linearGain * 10.0f <= 1.0001f)
+
+        // Non-finite settings must not throw or produce NaN
+        val safeRes = ReplayGainCalculator.calculate(
+            tags = ReplayGainTags(trackGainDb = Float.NaN, trackPeak = Float.POSITIVE_INFINITY),
+            settings = ReplayGainSettings(minGainDb = Float.NaN, maxGainDb = Float.NaN, preampWithRgDb = Float.NaN)
+        )
+        assertTrue(safeRes.appliedGainDb.isFinite())
+        assertTrue(safeRes.linearGain.isFinite())
+    }
 }

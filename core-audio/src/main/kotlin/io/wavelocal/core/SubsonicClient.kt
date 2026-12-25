@@ -49,10 +49,16 @@ interface SubsonicHttpTransport {
 
 class UrlConnectionSubsonicTransport(
     private val connectTimeoutMs: Int = 8_000,
-    private val readTimeoutMs: Int = 15_000
+    private val readTimeoutMs: Int = 15_000,
+    private val maxResponseBytes: Int = DEFAULT_MAX_RESPONSE_BYTES
 ) : SubsonicHttpTransport {
     override fun get(url: String): String {
-        val connection = (URL(url).openConnection() as HttpURLConnection).apply {
+        val parsed = URL(url)
+        val scheme = parsed.protocol.lowercase()
+        if (scheme != "http" && scheme != "https") {
+            throw SubsonicException(0, "Unsupported URL scheme: $scheme")
+        }
+        val connection = (parsed.openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = connectTimeoutMs
             readTimeout = readTimeoutMs
@@ -61,7 +67,7 @@ class UrlConnectionSubsonicTransport(
         try {
             val code = connection.responseCode
             val stream = if (code in 200..299) connection.inputStream else connection.errorStream
-            val body = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
+            val body = stream?.use { readCappedUtf8(it, maxResponseBytes) }.orEmpty()
             if (code !in 200..299) {
                 throw SubsonicException(code, "HTTP $code from server")
             }
@@ -69,6 +75,26 @@ class UrlConnectionSubsonicTransport(
         } finally {
             connection.disconnect()
         }
+    }
+
+    private fun readCappedUtf8(input: java.io.InputStream, maxBytes: Int): String {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > maxBytes) {
+                throw SubsonicException(0, "Subsonic response exceeds max size ($maxBytes bytes)")
+            }
+            out.write(buf, 0, n)
+        }
+        return String(out.toByteArray(), StandardCharsets.UTF_8)
+    }
+
+    companion object {
+        private const val DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
     }
 }
 
@@ -367,6 +393,7 @@ internal sealed class SimpleJson {
 
     private class Parser(private val src: String) {
         var pos = 0
+        private var depth = 0
 
         fun isEnd(): Boolean = pos >= src.length
 
@@ -399,59 +426,73 @@ internal sealed class SimpleJson {
         }
 
         private fun parseObject(): Obj {
-            pos++ // '{'
-            skipWhitespace()
-            val map = linkedMapOf<String, SimpleJson>()
-            if (pos < src.length && src[pos] == '}') {
-                pos++
-                return Obj(map)
-            }
-            while (true) {
+            if (++depth > MAX_JSON_DEPTH) throw IllegalArgumentException("JSON nesting exceeds max depth ($MAX_JSON_DEPTH)")
+            try {
+                pos++ // '{'
                 skipWhitespace()
-                if (isEnd() || src[pos] != '"') {
-                    throw IllegalArgumentException("Expected object key at index $pos")
+                val map = linkedMapOf<String, SimpleJson>()
+                if (pos < src.length && src[pos] == '}') {
+                    pos++
+                    return Obj(map)
                 }
-                val key = parseString()
-                skipWhitespace()
-                if (isEnd() || src[pos] != ':') {
-                    throw IllegalArgumentException("Expected ':' at index $pos")
-                }
-                pos++
-                map[key] = parseValue()
-                skipWhitespace()
-                if (isEnd()) throw IllegalArgumentException("Unterminated JSON object")
-                when (src[pos]) {
-                    ',' -> pos++
-                    '}' -> {
-                        pos++
-                        return Obj(map)
+                while (true) {
+                    skipWhitespace()
+                    if (isEnd() || src[pos] != '"') {
+                        throw IllegalArgumentException("Expected object key at index $pos")
                     }
-                    else -> throw IllegalArgumentException("Expected ',' or '}' at index $pos")
+                    val key = parseString()
+                    skipWhitespace()
+                    if (isEnd() || src[pos] != ':') {
+                        throw IllegalArgumentException("Expected ':' at index $pos")
+                    }
+                    pos++
+                    map[key] = parseValue()
+                    skipWhitespace()
+                    if (isEnd()) throw IllegalArgumentException("Unterminated JSON object")
+                    when (src[pos]) {
+                        ',' -> pos++
+                        '}' -> {
+                            pos++
+                            return Obj(map)
+                        }
+                        else -> throw IllegalArgumentException("Expected ',' or '}' at index $pos")
+                    }
                 }
+            } finally {
+                depth--
             }
         }
 
         private fun parseArray(): Arr {
-            pos++ // '['
-            skipWhitespace()
-            val items = mutableListOf<SimpleJson>()
-            if (pos < src.length && src[pos] == ']') {
-                pos++
-                return Arr(items)
-            }
-            while (true) {
-                items.add(parseValue())
+            if (++depth > MAX_JSON_DEPTH) throw IllegalArgumentException("JSON nesting exceeds max depth ($MAX_JSON_DEPTH)")
+            try {
+                pos++ // '['
                 skipWhitespace()
-                if (isEnd()) throw IllegalArgumentException("Unterminated JSON array")
-                when (src[pos]) {
-                    ',' -> pos++
-                    ']' -> {
-                        pos++
-                        return Arr(items)
-                    }
-                    else -> throw IllegalArgumentException("Expected ',' or ']' at index $pos")
+                val items = mutableListOf<SimpleJson>()
+                if (pos < src.length && src[pos] == ']') {
+                    pos++
+                    return Arr(items)
                 }
+                while (true) {
+                    items.add(parseValue())
+                    skipWhitespace()
+                    if (isEnd()) throw IllegalArgumentException("Unterminated JSON array")
+                    when (src[pos]) {
+                        ',' -> pos++
+                        ']' -> {
+                            pos++
+                            return Arr(items)
+                        }
+                        else -> throw IllegalArgumentException("Expected ',' or ']' at index $pos")
+                    }
+                }
+            } finally {
+                depth--
             }
+        }
+
+        companion object {
+            private const val MAX_JSON_DEPTH = 128
         }
 
         private fun parseString(): String {

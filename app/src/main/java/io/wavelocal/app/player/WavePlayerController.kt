@@ -22,6 +22,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 
 data class PlayerPlaybackState(
     val activeTrack: Track? = null,
@@ -66,6 +67,8 @@ class WavePlayerController(
     private val _playbackState = MutableStateFlow(PlayerPlaybackState())
     override val playbackState: StateFlow<PlayerPlaybackState> = _playbackState.asStateFlow()
 
+    private val playerLock = Any()
+    private val prepareGeneration = AtomicLong(0L)
     private var mediaPlayer: MediaPlayer? = null
     private var hardwareEqualizer: Equalizer? = null
     private var lastEqEngine: EqualizerEngine? = null
@@ -77,6 +80,7 @@ class WavePlayerController(
     private fun effectiveVolume(): Float = (currentGainLinear * duckMultiplier).coerceIn(0.0f, 1.0f)
 
     override fun loadAndPlay(track: Track, autoPlay: Boolean) {
+        val gen = prepareGeneration.incrementAndGet()
         prepareJob?.cancel()
         progressJob?.cancel()
         releasePlayerOnly()
@@ -123,11 +127,11 @@ class WavePlayerController(
         )
         prepareJob = scope.launch {
             val prepared = withContext(Dispatchers.IO) {
-                tryPrepareMediaPlayer(ctx, track, autoPlay)
+                tryPrepareMediaPlayer(ctx, track, autoPlay, gen)
             }
-            if (!isActive) return@launch
+            if (!isActive || prepareGeneration.get() != gen) return@launch
             if (prepared) {
-                startProgressLoop()
+                if (autoPlay) startProgressLoop()
             } else {
                 onAbandonAudioFocus()
                 _playbackState.value = PlayerPlaybackState(
@@ -167,17 +171,23 @@ class WavePlayerController(
     }
 
     override fun pause() {
-        runCatching {
-            if (mediaPlayer?.isPlaying == true) {
-                mediaPlayer?.pause()
+        progressJob?.cancel()
+        progressJob = null
+        synchronized(playerLock) {
+            runCatching {
+                if (mediaPlayer?.isPlaying == true) {
+                    mediaPlayer?.pause()
+                }
             }
         }
         _playbackState.update { it.copy(isPlaying = false) }
     }
 
     override fun stop() {
+        prepareGeneration.incrementAndGet()
         prepareJob?.cancel()
         progressJob?.cancel()
+        progressJob = null
         releasePlayerOnly()
         onAbandonAudioFocus()
         _playbackState.update {
@@ -243,14 +253,17 @@ class WavePlayerController(
     }
 
     override fun release() {
+        prepareGeneration.incrementAndGet()
         prepareJob?.cancel()
         progressJob?.cancel()
+        progressJob = null
         releasePlayerOnly()
         onAbandonAudioFocus()
         scope.cancel()
     }
 
-    private fun tryPrepareMediaPlayer(ctx: Context, track: Track, autoPlay: Boolean): Boolean {
+    private fun tryPrepareMediaPlayer(ctx: Context, track: Track, autoPlay: Boolean, generation: Long): Boolean {
+        var createdPlayer: MediaPlayer? = null
         return try {
             val vol = effectiveVolume()
             val mp = MediaPlayer().apply {
@@ -275,37 +288,54 @@ class WavePlayerController(
                 }
                 setVolume(vol, vol)
                 setOnCompletionListener {
-                    _playbackState.update { it.copy(isPlaying = false, positionMs = it.durationMs) }
-                    onTrackCompleted()
+                    if (prepareGeneration.get() == generation) {
+                        _playbackState.update { it.copy(isPlaying = false, positionMs = it.durationMs) }
+                        onTrackCompleted()
+                    }
                 }
                 setOnErrorListener { _, _, _ ->
-                    _playbackState.update {
-                        it.copy(isPlaying = false, statusMessage = "Playback error for ${track.title}")
+                    if (prepareGeneration.get() == generation) {
+                        _playbackState.update {
+                            it.copy(isPlaying = false, statusMessage = "Playback error for ${track.title}")
+                        }
                     }
                     true
                 }
                 prepare()
             }
-
-            mediaPlayer = mp
-            attachHardwareEqualizer(mp.audioSessionId)
-            if (autoPlay) mp.start()
+            createdPlayer = mp
 
             val resolvedDuration = mp.duration.takeIf { it > 0 }?.toLong() ?: track.durationMs
+            val attachedEqBands: Int
+            synchronized(playerLock) {
+                if (prepareGeneration.get() != generation) {
+                    runCatching { mp.release() }
+                    return false
+                }
+                releasePlayerOnlyLocked()
+                mediaPlayer = mp
+                attachHardwareEqualizer(mp.audioSessionId)
+                attachedEqBands = hardwareEqualizer?.numberOfBands?.toInt() ?: 0
+                if (autoPlay) mp.start()
+            }
+
             _playbackState.value = PlayerPlaybackState(
                 activeTrack = track,
                 isPlaying = autoPlay,
                 positionMs = 0L,
                 durationMs = resolvedDuration,
                 isHardwareAudioAttached = true,
-                hardwareEqBandCount = hardwareEqualizer?.numberOfBands?.toInt() ?: 0,
+                hardwareEqBandCount = attachedEqBands,
                 appliedVolumeLinear = vol,
                 isDucked = duckMultiplier < 0.99f,
                 statusMessage = null
             )
             true
         } catch (_: Exception) {
-            releasePlayerOnly()
+            runCatching { createdPlayer?.release() }
+            if (prepareGeneration.get() == generation) {
+                releasePlayerOnly()
+            }
             false
         }
     }
@@ -346,12 +376,23 @@ class WavePlayerController(
     }
 
     private fun releasePlayerOnly() {
-        runCatching { hardwareEqualizer?.release() }
-        hardwareEqualizer = null
-        runCatching {
-            mediaPlayer?.stop()
-            mediaPlayer?.release()
+        synchronized(playerLock) {
+            releasePlayerOnlyLocked()
         }
+    }
+
+    private fun releasePlayerOnlyLocked() {
+        val eq = hardwareEqualizer
+        hardwareEqualizer = null
+        runCatching { eq?.release() }
+
+        val mp = mediaPlayer
         mediaPlayer = null
+        if (mp != null) {
+            runCatching {
+                if (mp.isPlaying) mp.stop()
+            }
+            runCatching { mp.release() }
+        }
     }
 }

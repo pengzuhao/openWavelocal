@@ -1,0 +1,44 @@
+name: Feature Request
+description: Propose an audiophile feature, protocol enhancement, or UI improvement for WaveLocal.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        WaveLocal is intentionally lightweight, offline-first, ad-free, and keeps `:core-audio` free of third-party runtime dependencies.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Listening Workflow
+      description: What real listening or library-management pain point does this solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the desired behavior, UI interaction, or protocol/DSP capability.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Target Module
+      options:
+        - ":core-audio (Tag Parser, EQ/ReplayGain, Queue, M3U8, Subsonic/WebDAV)"
+        - ":app (Compose UI, WavePlaybackService, MediaStore, CoverArt)"
+        - Both / Not sure
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered (optional)
+      description: Any trade-offs, workarounds, or compatibility notes?
+    validations:
+      required: false

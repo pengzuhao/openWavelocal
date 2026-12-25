@@ -102,7 +102,7 @@ object CoverArtLoader {
         val coverId = track.coverArtId
         if (!coverId.isNullOrBlank() && coverId.startsWith("content://")) {
             val albumArtBytes = runCatching {
-                context.contentResolver.openInputStream(coverId.toUri())?.use { it.readBytes() }
+                context.contentResolver.openInputStream(coverId.toUri())?.use { readCapped(it, MAX_ART_BYTES) }
             }.getOrNull()
             if (albumArtBytes != null && albumArtBytes.isNotEmpty()) {
                 decodeSampledBitmap(albumArtBytes)?.let { return it }
@@ -134,7 +134,10 @@ object CoverArtLoader {
             it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
         } ?: return null
         val server = servers.firstOrNull { it.id == track.serverId }
-        val authHeader = if (server != null && server.username.isNotBlank()) {
+        val authHeader = if (server != null &&
+            server.username.isNotBlank() &&
+            WebDavClient.isSameOrigin(server.baseUrl, url)
+        ) {
             WebDavClient.buildBasicAuthHeader(server.username, server.password)
         } else {
             null

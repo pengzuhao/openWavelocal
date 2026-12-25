@@ -84,8 +84,12 @@ object WavePlaybackHost {
     }
 
     internal fun attachService(service: WavePlaybackService, serviceController: WavePlayerController) {
+        val previousFallback = controller
         serviceInstance = service
         controller = serviceController
+        if (previousFallback != null && previousFallback !== serviceController) {
+            runCatching { previousFallback.release() }
+        }
         _serviceRunning.value = true
         mirrorJob?.cancel()
         mirrorJob = hostScope.launch {
@@ -110,6 +114,7 @@ object WavePlaybackHost {
         val server = transportDelegate?.currentServers()?.firstOrNull { it.id == track.serverId }
             ?: return emptyMap()
         if (server.username.isBlank()) return emptyMap()
+        if (!WebDavClient.isSameOrigin(server.baseUrl, track.uri)) return emptyMap()
         return mapOf("Authorization" to WebDavClient.buildBasicAuthHeader(server.username, server.password))
     }
 

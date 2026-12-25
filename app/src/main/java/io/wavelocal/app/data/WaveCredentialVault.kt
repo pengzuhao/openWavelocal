@@ -111,7 +111,9 @@ class SoftwareAesGcmCipher(
         if (!encoded.startsWith("v1:gcm:")) return null
         return runCatching {
             val combined = Base64.getDecoder().decode(encoded.removePrefix("v1:gcm:"))
+            if (combined.size < 2) return null
             val ivLen = combined[0].toInt() and 0xFF
+            if (ivLen <= 0 || 1 + ivLen >= combined.size) return null
             val iv = combined.copyOfRange(1, 1 + ivLen)
             val ciphertext = combined.copyOfRange(1 + ivLen, combined.size)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")

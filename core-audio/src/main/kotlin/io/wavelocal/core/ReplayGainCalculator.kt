@@ -49,9 +49,13 @@ object ReplayGainCalculator {
         additionalHeadroomDb: Float = 0.0f
     ): ReplayGainResult {
         val safeHeadroom = if (additionalHeadroomDb.isFinite()) additionalHeadroomDb else 0.0f
+        val safeMinDb = if (settings.minGainDb.isFinite()) settings.minGainDb else -18.0f
+        val safeMaxDb = if (settings.maxGainDb.isFinite()) settings.maxGainDb else 12.0f
+        val minDb = minOf(safeMinDb, safeMaxDb)
+        val maxDb = maxOf(safeMinDb, safeMaxDb)
 
         if (settings.mode == ReplayGainMode.OFF) {
-            val baseDb = safeHeadroom.coerceIn(settings.minGainDb, settings.maxGainDb)
+            val baseDb = safeHeadroom.coerceIn(minDb, maxDb)
             return ReplayGainResult(
                 appliedGainDb = baseDb,
                 linearGain = dbToLinear(baseDb),
@@ -70,32 +74,36 @@ object ReplayGainCalculator {
         }
 
         val (selectedGain, selectedPeak, source) = selectTag(tags, preferAlbum)
+        val safePreampWith = if (settings.preampWithRgDb.isFinite()) settings.preampWithRgDb else 0f
+        val safePreampWithout = if (settings.preampWithoutRgDb.isFinite()) settings.preampWithoutRgDb else -3f
+        val safeSelectedGain = selectedGain?.takeIf { it.isFinite() }
 
         val desiredDb = when (source) {
             ReplayGainSource.TRACK_TAG, ReplayGainSource.ALBUM_TAG -> {
-                (selectedGain ?: 0f) + settings.preampWithRgDb + safeHeadroom
+                (safeSelectedGain ?: 0f) + safePreampWith + safeHeadroom
             }
             ReplayGainSource.FALLBACK_PREAMP, ReplayGainSource.NONE -> {
-                settings.preampWithoutRgDb + safeHeadroom
+                safePreampWithout + safeHeadroom
             }
         }
 
         val clampedDb = desiredDb
             .takeIf { it.isFinite() }
-            ?.coerceIn(settings.minGainDb, settings.maxGainDb)
+            ?.coerceIn(minDb, maxDb)
             ?: 0f
 
         var linear = dbToLinear(clampedDb)
         var appliedDb = clampedDb
         var clippingPrevented = false
 
-        val ceiling = settings.ceilingLinear.coerceIn(0.1f, 1.0f)
+        val ceiling = if (settings.ceilingLinear.isFinite()) settings.ceilingLinear.coerceIn(0.1f, 1.0f) else 1.0f
         if (settings.preventClipping && selectedPeak != null && selectedPeak.isFinite() && selectedPeak > 0f) {
             val maxSafeLinear = ceiling / selectedPeak
             if (linear > maxSafeLinear) {
-                linear = maxSafeLinear
-                appliedDb = linearToDb(linear).coerceIn(settings.minGainDb, settings.maxGainDb)
-                linear = dbToLinear(appliedDb)
+                // Never clamp upward above maxSafeLinear, otherwise clipping protection is defeated
+                val safeLinear = maxSafeLinear.coerceAtMost(dbToLinear(maxDb))
+                appliedDb = linearToDb(safeLinear).coerceAtMost(maxDb)
+                linear = dbToLinear(appliedDb).coerceAtMost(maxSafeLinear)
                 clippingPrevented = true
             }
         }

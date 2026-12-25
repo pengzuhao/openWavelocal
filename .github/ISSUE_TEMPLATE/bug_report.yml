@@ -1,0 +1,72 @@
+name: Bug Report
+description: Report a playback, metadata parsing, EQ/ReplayGain, or Navidrome/WebDAV issue in WaveLocal.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please include exact device, audio format, or server details so we can reproduce it cleanly.
+        **Never paste real Navidrome/WebDAV passwords, auth tokens, or private server credentials.**
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the unexpected behavior and what you expected instead.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area
+      options:
+        - Local Playback / WavePlaybackService
+        - FLAC / ID3v2 Binary Tag Parsing (:core-audio)
+        - 10-Band EQ / Hardware Equalizer / ReplayGain
+        - Navidrome / OpenSubsonic Sync & Streaming
+        - WebDAV PROPFIND & Streaming
+        - M3U8 Playlists / Queue / Sleep Timer
+        - Jetpack Compose UI / Cover Art
+        - Build / Gradle / Tests
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Device, Android Version & App Version
+      description: e.g., Pixel 8, Android 15 (API 35), WaveLocal 0.1.0
+      placeholder: "Device / Android API / WaveLocal version"
+    validations:
+      required: true
+
+  - type: input
+    id: media_details
+    attributes:
+      label: Audio Format / Server Details (optional)
+      description: e.g., FLAC 24-bit/96kHz, MP3 ID3v2.4, Navidrome 0.54, Nextcloud WebDAV
+      placeholder: "Format or server version (no passwords or private URLs)"
+    validations:
+      required: false
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open Library / Servers
+        2. Tap ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Banner Message or Relevant Logcat (redacted)
+      description: Paste any error banner text or stack trace with credentials removed.
+      render: text
+    validations:
+      required: false

@@ -19,6 +19,10 @@ object AudioTagParser {
     private val FLAC_MAGIC = byteArrayOf('f'.code.toByte(), 'L'.code.toByte(), 'a'.code.toByte(), 'C'.code.toByte())
     private val ID3_MAGIC = byteArrayOf('I'.code.toByte(), 'D'.code.toByte(), '3'.code.toByte())
     private const val MAX_HEADER_READ_BYTES = 8 * 1024 * 1024
+    private const val MAX_FLAC_BLOCKS = 1_024
+    private const val MAX_VORBIS_COMMENTS = 4_096
+    private const val MAX_ID3_FRAMES = 4_096
+    private const val MAX_COVER_ART_BYTES = 8 * 1024 * 1024
 
     fun parse(file: File): ParsedAudioTags {
         file.inputStream().use { input ->
@@ -82,28 +86,34 @@ object AudioTagParser {
 
     private fun extractFlacPicture(bytes: ByteArray, startOffset: Int): ByteArray? {
         var offset = startOffset + 4
-        while (offset + 4 <= bytes.size) {
+        var blockCount = 0
+        while (offset + 4 <= bytes.size && blockCount < MAX_FLAC_BLOCKS) {
+            blockCount++
             val blockHeader = bytes[offset].toInt() and 0xFF
             val isLast = (blockHeader and 0x80) != 0
             val blockType = blockHeader and 0x7F
             val blockLength = readUInt24BE(bytes, offset + 1)
             offset += 4
-            if (blockLength < 0 || offset + blockLength > bytes.size) break
+            if (blockLength < 0 || blockLength > bytes.size - offset) break
 
             if (blockType == 6 && blockLength >= 32) { // METADATA_BLOCK_PICTURE
                 val end = offset + blockLength
                 var pos = offset + 4 // skip picture type (4)
                 if (pos + 4 > end) break
-                val mimeLen = readUInt32BE(bytes, pos).toInt()
-                pos += 4 + mimeLen
-                if (pos + 4 > end || mimeLen < 0) break
-                val descLen = readUInt32BE(bytes, pos).toInt()
-                pos += 4 + descLen + 16 // skip description + width(4)+height(4)+depth(4)+colors(4)
-                if (pos + 4 > end || descLen < 0) break
-                val dataLen = readUInt32BE(bytes, pos).toInt()
+                val mimeLen = readUInt32BE(bytes, pos)
                 pos += 4
-                if (dataLen > 0 && pos + dataLen <= end) {
-                    return bytes.copyOfRange(pos, pos + dataLen)
+                if (mimeLen < 0L || mimeLen > (end - pos).toLong()) break
+                pos += mimeLen.toInt()
+                if (pos + 4 > end) break
+                val descLen = readUInt32BE(bytes, pos)
+                pos += 4
+                if (descLen < 0L || descLen + 16L > (end - pos).toLong()) break
+                pos += descLen.toInt() + 16 // skip description + width(4)+height(4)+depth(4)+colors(4)
+                if (pos + 4 > end) break
+                val dataLen = readUInt32BE(bytes, pos)
+                pos += 4
+                if (dataLen > 0L && dataLen <= MAX_COVER_ART_BYTES.toLong() && dataLen <= (end - pos).toLong()) {
+                    return bytes.copyOfRange(pos, pos + dataLen.toInt())
                 }
             }
             offset += blockLength
@@ -124,7 +134,9 @@ object AudioTagParser {
             val extSize = if (majorVersion == 4) readSynchsafeInt(body, 0).toLong() else 4L + readUInt32BE(body, 0)
             if (extSize > 0 && extSize <= body.size) pos += extSize.toInt()
         }
-        while (pos + 10 <= body.size) {
+        var frameCount = 0
+        while (pos + 10 <= body.size && frameCount < MAX_ID3_FRAMES) {
+            frameCount++
             if (body[pos].toInt() == 0 && body[pos + 1].toInt() == 0 &&
                 body[pos + 2].toInt() == 0 && body[pos + 3].toInt() == 0
             ) break
@@ -172,14 +184,16 @@ object AudioTagParser {
         var durationMs: Long? = null
         val comments = linkedMapOf<String, MutableList<String>>()
 
-        while (offset + 4 <= bytes.size) {
+        var blockCount = 0
+        while (offset + 4 <= bytes.size && blockCount < MAX_FLAC_BLOCKS) {
+            blockCount++
             val blockHeader = bytes[offset].toInt() and 0xFF
             val isLast = (blockHeader and 0x80) != 0
             val blockType = blockHeader and 0x7F
             val blockLength = readUInt24BE(bytes, offset + 1)
             offset += 4
 
-            if (blockLength < 0 || offset + blockLength > bytes.size) {
+            if (blockLength < 0 || blockLength > bytes.size - offset) {
                 break
             }
 
@@ -279,14 +293,14 @@ object AudioTagParser {
         pos += vendorLen.toInt()
 
         if (pos + 4 > end) return
-        val commentCount = readUInt32LE(bytes, pos)
+        val commentCount = minOf(readUInt32LE(bytes, pos), MAX_VORBIS_COMMENTS.toLong())
         pos += 4
 
         var i = 0L
         while (i < commentCount && pos + 4 <= end) {
             val commentLen = readUInt32LE(bytes, pos)
             pos += 4
-            if (commentLen < 0 || pos + commentLen > end) break
+            if (commentLen < 0L || commentLen > (end - pos).toLong()) break
             val commentStr = String(bytes, pos, commentLen.toInt(), StandardCharsets.UTF_8)
             pos += commentLen.toInt()
 
@@ -336,7 +350,9 @@ object AudioTagParser {
         val rawMap = linkedMapOf<String, MutableList<String>>()
 
         if (majorVersion == 3 || majorVersion == 4) {
-            while (pos + 10 <= body.size) {
+            var frameCount = 0
+            while (pos + 10 <= body.size && frameCount < MAX_ID3_FRAMES) {
+                frameCount++
                 // Padding begins with 0x00 bytes
                 if (body[pos].toInt() == 0 && body[pos + 1].toInt() == 0 &&
                     body[pos + 2].toInt() == 0 && body[pos + 3].toInt() == 0
